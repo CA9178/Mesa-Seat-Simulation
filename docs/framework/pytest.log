@@ -1,0 +1,10 @@
+﻿============================= test session starts =============================
+platform win32 -- Python 3.15.3, pytest-9.2.0, pluggy-1.7.0 -- D:\learn\Mesa-Seat-Simulation\.venv\Scripts\python.exe
+rootdir: D:\learn\Mesa-Seat-Simulation
+plugins: anyio-4.16.0, platformdirs-4.16.0
+collecting ... collected 2 items
+
+docs/framework/check_example.py::test_collection PASSED                  [ 50%]
+docs/framework/check_example.py::test_repeatability PASSED               [100%]
+
+============================== 2 passed in 0.95s ==============================

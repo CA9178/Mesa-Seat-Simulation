@@ -1,0 +1,20 @@
+Controls
+Play Interval (ms)
+Render Interval (steps)
+Use Threads
+RESET
+▶
+STEP
+Model Parameters
+Random Seed
+Agent density
+Fraction minority
+Homophily
+Information
+Time: 0.0
+Schelling
+PAGE 0
+
+Happy agents: 226
+
+This website runs on Solara

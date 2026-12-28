@@ -1,0 +1,17 @@
+﻿3.15.3 (tags/v3.15.3:3c3c05e, Dec  8 2026, 12:38:11) [MSC v.1952 64 bit (AMD64)]
+Before 45 After 95 Added 50 Removed/changed 0
+altair; extra == 'examples'
+matplotlib; extra == 'examples'
+networkx; extra == 'examples'
+pytest; extra == 'examples'
+scipy; extra == 'examples'
+solara>=1.65.2; extra == 'examples'
+starlette; extra == 'examples'
+No broken requirements found.
+
+hello (1440, 1050)
+schelling (1440, 1050)
+step (1440, 1050)
+18501 connect result 10013
+18765 connect result 10013
+Task docx c682ba2b63acce998d7f38c31fb9d6de5d4b120603ad45961c9504a68319fd6e

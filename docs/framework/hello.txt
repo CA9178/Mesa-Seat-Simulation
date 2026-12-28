@@ -1,0 +1,38 @@
+Skip to main content
+
+Pages
+
+waving_hand
+
+Hello
+
+table
+
+DataFrame demo
+
+show_chart
+
+Plotting demo
+
+public
+
+Mapping demo
+
+animation
+
+Animation demo
+
+Deploy
+Welcome to Streamlit! 👋
+
+Streamlit is an open-source app framework built specifically for machine learning and data science projects.
+
+👈 Select a demo from the sidebar to see some examples of what Streamlit can do!
+
+Want to learn more?
+Check out streamlit.io
+Jump into our documentation
+Ask a question in our community forums
+See more complex demos
+Use a neural net to analyze the Udacity Self-driving Car Image Dataset
+Explore a New York City rideshare dataset

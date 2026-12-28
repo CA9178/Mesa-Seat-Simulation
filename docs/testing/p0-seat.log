@@ -1,0 +1,34 @@
+﻿============================= test session starts =============================
+platform win32 -- Python 3.15.3, pytest-9.2.0, pluggy-1.7.0 -- D:\learn\Mesa-Seat-Simulation\.venv\Scripts\python.exe
+rootdir: D:\learn\Mesa-Seat-Simulation
+configfile: pytest.ini
+plugins: anyio-4.16.0, platformdirs-4.16.0
+collecting ... collected 25 items
+
+tests/test_seat.py::test_lifecycle_and_snapshots[0] PASSED               [  4%]
+tests/test_seat.py::test_lifecycle_and_snapshots[student-A] PASSED       [  8%]
+tests/test_seat.py::test_invalid_transition[FREE-hold] PASSED            [ 12%]
+tests/test_seat.py::test_invalid_transition[FREE-resume] PASSED          [ 16%]
+tests/test_seat.py::test_invalid_transition[FREE-release] PASSED         [ 20%]
+tests/test_seat.py::test_invalid_transition[OCCUPIED-occupy] PASSED      [ 24%]
+tests/test_seat.py::test_invalid_transition[OCCUPIED-resume] PASSED      [ 28%]
+tests/test_seat.py::test_invalid_transition[HELD-occupy] PASSED          [ 32%]
+tests/test_seat.py::test_invalid_transition[HELD-hold] PASSED            [ 36%]
+tests/test_seat.py::test_invalid_transition[HELD-release] PASSED         [ 40%]
+tests/test_seat.py::test_other_student_cannot_take_control[OCCUPIED-hold] PASSED [ 44%]
+tests/test_seat.py::test_other_student_cannot_take_control[OCCUPIED-release] PASSED [ 48%]
+tests/test_seat.py::test_other_student_cannot_take_control[HELD-resume] PASSED [ 52%]
+tests/test_seat.py::test_other_student_cannot_take_control[OCCUPIED-occupy] PASSED [ 56%]
+tests/test_seat.py::test_other_student_cannot_take_control[HELD-occupy] PASSED [ 60%]
+tests/test_seat.py::test_inconsistent_snapshot_rejected[FREE-0] PASSED   [ 64%]
+tests/test_seat.py::test_inconsistent_snapshot_rejected[OCCUPIED-None] PASSED [ 68%]
+tests/test_seat.py::test_inconsistent_snapshot_rejected[HELD-None] PASSED [ 72%]
+tests/test_seat.py::test_inconsistent_snapshot_rejected[RESERVED-1] PASSED [ 76%]
+tests/test_seat.py::test_inconsistent_snapshot_rejected[FREE-None] PASSED [ 80%]
+tests/test_seat.py::test_invalid_id_cannot_impersonate_owner[None] PASSED [ 84%]
+tests/test_seat.py::test_invalid_id_cannot_impersonate_owner[True] PASSED [ 88%]
+tests/test_seat.py::test_invalid_id_cannot_impersonate_owner[1.0] PASSED [ 92%]
+tests/test_seat.py::test_invalid_id_cannot_impersonate_owner[  ] PASSED  [ 96%]
+tests/test_seat.py::test_snapshot_cannot_be_modified_directly PASSED     [100%]
+
+============================= 25 passed in 0.05s ==============================
