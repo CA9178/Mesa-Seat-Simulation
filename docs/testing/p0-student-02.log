@@ -1,0 +1,25 @@
+﻿============================= test session starts =============================
+platform win32 -- Python 3.15.3, pytest-9.2.0, pluggy-1.7.0 -- D:\learn\Mesa-Seat-Simulation\.venv\Scripts\python.exe
+rootdir: D:\learn\Mesa-Seat-Simulation
+configfile: pytest.ini
+plugins: anyio-4.16.0, platformdirs-4.16.0
+collecting ... collected 16 items
+
+tests/test_student.py::test_independent_wait_records PASSED              [  6%]
+tests/test_student.py::test_invalid_wait_record[args0] PASSED            [ 12%]
+tests/test_student.py::test_invalid_wait_record[args1] PASSED            [ 18%]
+tests/test_student.py::test_invalid_wait_record[args2] PASSED            [ 25%]
+tests/test_student.py::test_invalid_wait_record[args3] PASSED            [ 31%]
+tests/test_student.py::test_invalid_wait_record[args4] PASSED            [ 37%]
+tests/test_student.py::test_initial_registration PASSED                  [ 43%]
+tests/test_student.py::test_invalid_registration[args0] PASSED           [ 50%]
+tests/test_student.py::test_invalid_registration[args1] PASSED           [ 56%]
+tests/test_student.py::test_invalid_registration[args2] PASSED           [ 62%]
+tests/test_student.py::test_invalid_registration[args3] PASSED           [ 68%]
+tests/test_student.py::test_invalid_registration[args4] PASSED           [ 75%]
+tests/test_student.py::test_invalid_registration[args5] PASSED           [ 81%]
+tests/test_student.py::test_invalid_registration[args6] PASSED           [ 87%]
+tests/test_student.py::test_invalid_registration[args7] PASSED           [ 93%]
+tests/test_student.py::test_start_once_at_arrival PASSED                 [100%]
+
+============================= 16 passed in 0.82s ==============================

@@ -1,0 +1,15 @@
+﻿============================= test session starts =============================
+platform win32 -- Python 3.15.3, pytest-9.2.0, pluggy-1.7.0 -- D:\learn\Mesa-Seat-Simulation\.venv\Scripts\python.exe
+rootdir: D:\learn\Mesa-Seat-Simulation
+configfile: pytest.ini
+plugins: anyio-4.16.0, platformdirs-4.16.0
+collecting ... collected 6 items
+
+tests/test_student.py::test_independent_wait_records PASSED              [ 16%]
+tests/test_student.py::test_invalid_wait_record[args0] PASSED            [ 33%]
+tests/test_student.py::test_invalid_wait_record[args1] PASSED            [ 50%]
+tests/test_student.py::test_invalid_wait_record[args2] PASSED            [ 66%]
+tests/test_student.py::test_invalid_wait_record[args3] PASSED            [ 83%]
+tests/test_student.py::test_invalid_wait_record[args4] PASSED            [100%]
+
+============================== 6 passed in 0.79s ==============================

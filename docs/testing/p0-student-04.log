@@ -1,0 +1,38 @@
+﻿============================= test session starts =============================
+platform win32 -- Python 3.15.3, pytest-9.2.0, pluggy-1.7.0 -- D:\learn\Mesa-Seat-Simulation\.venv\Scripts\python.exe
+rootdir: D:\learn\Mesa-Seat-Simulation
+configfile: pytest.ini
+plugins: anyio-4.16.0, platformdirs-4.16.0
+collecting ... collected 29 items
+
+tests/test_student.py::test_independent_wait_records PASSED              [  3%]
+tests/test_student.py::test_invalid_wait_record[args0] PASSED            [  6%]
+tests/test_student.py::test_invalid_wait_record[args1] PASSED            [ 10%]
+tests/test_student.py::test_invalid_wait_record[args2] PASSED            [ 13%]
+tests/test_student.py::test_invalid_wait_record[args3] PASSED            [ 17%]
+tests/test_student.py::test_invalid_wait_record[args4] PASSED            [ 20%]
+tests/test_student.py::test_initial_registration PASSED                  [ 24%]
+tests/test_student.py::test_invalid_registration[args0] PASSED           [ 27%]
+tests/test_student.py::test_invalid_registration[args1] PASSED           [ 31%]
+tests/test_student.py::test_invalid_registration[args2] PASSED           [ 34%]
+tests/test_student.py::test_invalid_registration[args3] PASSED           [ 37%]
+tests/test_student.py::test_invalid_registration[args4] PASSED           [ 41%]
+tests/test_student.py::test_invalid_registration[args5] PASSED           [ 44%]
+tests/test_student.py::test_invalid_registration[args6] PASSED           [ 48%]
+tests/test_student.py::test_invalid_registration[args7] PASSED           [ 51%]
+tests/test_student.py::test_start_once_at_arrival PASSED                 [ 55%]
+tests/test_student.py::test_immediate_seating PASSED                     [ 58%]
+tests/test_student.py::test_censored_wait_continues PASSED               [ 62%]
+tests/test_student.py::test_reject_bad_wait_operations PASSED            [ 65%]
+tests/test_student.py::test_multiple_records_without_opening_p0_requeue PASSED [ 68%]
+tests/test_student.py::test_study_minute_boundaries PASSED               [ 72%]
+tests/test_student.py::test_absence_pauses_learning_and_keeps_seat PASSED [ 75%]
+tests/test_student.py::test_multiple_absences PASSED                     [ 79%]
+tests/test_student.py::test_invalid_absence PASSED                       [ 82%]
+tests/test_student.py::test_completed_exit_and_external_removal PASSED   [ 86%]
+tests/test_student.py::test_abandon_and_external_removal PASSED          [ 89%]
+tests/test_student.py::test_exited_cannot_act[False] PASSED              [ 93%]
+tests/test_student.py::test_exited_cannot_act[True] PASSED               [ 96%]
+tests/test_student.py::test_room_changes_are_external PASSED             [100%]
+
+============================= 29 passed in 0.87s ==============================
