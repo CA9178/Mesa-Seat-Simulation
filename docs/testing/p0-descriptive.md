@@ -1,4 +1,46 @@
-# Statistics 第二阶段 A～E 开发报告
+# Statistics 第二阶段 A～F 开发与验收报告
+
+## 阶段 F 最终回归
+
+**建议通过第二阶段验收，保留一项诊断改进。** 没有发现影响样本纳入或公式正确性的故障。未修改源码、测试、配置及依赖，未执行正式实验。
+
+### 本轮证据
+
+2026-12-29 在项目根目录执行，时间为本机 UTC+08:00。Python 3.15.3、pytest 9.2.0、SciPy 1.18.1。执行前两份 F 日志均不存在。本轮直接保存两个进程的标准输出，退出码均为 0。
+
+```powershell
+.\.venv\Scripts\python.exe -B -m pytest -p no:cacheprovider -v tests | Set-Content -Encoding UTF8 docs/testing/p0-descriptive-f.log
+.\.venv\Scripts\python.exe -B -m pytest -p no:cacheprovider -v tests/test_descriptive.py | Set-Content -Encoding UTF8 docs/testing/p0-descriptive-f-unit.log
+```
+
+| 日志 | 启动至最后写入 | pytest 结果 | 日志 SHA-256 |
+|---|---|---|---|
+| [完整回归](p0-descriptive-f.log) | 17:15:03.861–17:15:06.272 | 308 passed in 1.65s | AC07F5F291DA63714FC1D92B3EED07790B13BA45653950C3A305DEA9488538A9 |
+| [专项](p0-descriptive-f-unit.log) | 17:15:06.327–17:15:08.344 | 60 passed in 1.27s | F8E71EB98843CE0E1C68A198C6F9F2317061893125E1F244A2A4AFEBB10DC73F |
+
+逐行核对 PASSED 条目为 308 和 60，与各自尾部汇总一致。完整日志中 60 个唯一 Descriptive 用例编号与专项日志差集为空。专项已包含在完整回归中。后续 A～E 各节日志均为原阶段的历史记录。
+
+### 核查结果
+
+| 阶段 | 证据与结论 |
+|---|---|
+| A | descriptive.py 第 55～161 行。test_actual_contract_conflicts、test_actual_wait_conflicts 等通过。窗口、单位、版本和等待维度冲突被拒绝，缺失、空值与零值可区分。 |
+| B | 第 165～338 行。test_group_counts_and_reasons、test_selected_attempt_only_and_history_preserved、test_reused_demand_across_comparisons_rejected 等通过。五字段分组、显式选择、空组、计数守恒与 D6 符合设计。 |
+| C | 第 407～419 行。test_run_statistics_by_hand、test_unequal_denominators_have_equal_run_weights 等通过。运行等权，方差分母 n−1，奇偶中位数、空组、单样本、零方差符合设计。 |
+| D | 第 341～404 行。test_real_student_t_interval、test_missing_scipy_preserves_statistics 和 test_degenerate_interval_without_scipy 等通过。实测 t 分位数及模拟导入失败，描述量保留，零方差不依赖 SciPy。未在卸载 SciPy 的独立环境中复测。 |
+| E | 原 6 项真实链路测试通过，包括 test_real_two_metrics_from_minute_records 和 test_real_replay_and_random_stream_isolation。手算过程见 E 节。 |
+
+### 附加只读核查与遗留风险
+
+- 使用既有夹具在内存中组合 11 个槽位、11 次尝试。10 个选定运行中成功 7、失败 1、未完成 1、执行失败 1。成功中有效 3、缺失 2、无效 2。另有 1 个未运行槽位和 1 次未采用尝试。全部 9 种 ExclusionReason 均出现，逐条核对槽位和运行身份，未运行项 run_id 为空。指标键和分组保存在所属摘要中。
+- 递归遍历 prepare_samples 和 summarize_runs 上述输出的全部字段，覆盖 11 种冻结且带 slots 的数据类。集合均为元组，叶子为标量、字符串枚举或 None。原序、反序和循环移位后的计划及记录输出相等。检查针对正常接口产物，不涵盖绕过类型约束的任意直接构造。
+- **追溯限制**：PlanValidationError 提供结构化冲突，D6 消息列出双方比较组、槽位与运行。部分 MetricContractError 仅描述冲突类型。实测 definition_version 不匹配时抛出“指标定义版本冲突”，未附 run_id 或 slot_id。汇总中止，不会混入错误口径。批量定位仍需对照输入，建议后续补充身份和指标键。本轮未修改。合法输出的顺序确定性不保证多项非法输入的错误消息顺序固定。
+
+### SHA-256 与 Git
+
+13 个全文件哈希均与本报告原有基线匹配，包括 A 表的 10 个模块和 test_statistics.py，以及 descriptive.py（D 版 4976C5BC15FCE33703048906EFC0555BEBBFE4F228AA35FDE90E80D4265D6B10）和 test_descriptive.py（E 版 257F4FB2A39BA8D65E99A7B1AEC2A270E7E4116D04755D74594F8BA3B841FFD8）。
+
+开始时仅 docs/design/statistics-design.md 有既有未暂存修改，本轮未编辑。F 仅更新本报告并保存两份本地日志，日志按现有规则忽略。src 和 tests 相对 HEAD 无差异，暂存区无变更。
 
 ## 阶段 E 真实模块集成
 

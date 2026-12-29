@@ -1,6 +1,6 @@
-# 模块八第一阶段 · Statistics 统计分析调研
+# 模块八 · Statistics 统计分析设计
 
-状态为首期统计口径已按评审决策修订，待设计复核。本报告讨论已完成仿真之间的比较。数值例子仅供手算和未来单元测试。
+第一阶段已验收，回归基线为 248 passed。第二阶段 D1～D6 已确认，阶段 A 接口待人工确认，尚未编码。第二阶段以 §7～§9 为准，§4 留在第三阶段。数值示例仅供测试。
 
 ## 1. 实际接口与可识别性
 
@@ -101,11 +101,62 @@ P0 首期只实现普通配对 t 检验，结果标记为探索性，p 值未作
 | 口径隔离 | main、clearance、run 分开，人数放弃率与等待段放弃率不混同。保护停止的主窗指标仅用于另标诊断 |
 | 集成及不可变性 | 真实 Model → Collector → Metrics 的 P0 结果附运行元数据后可汇总。其他策略的配对先用合成冻结夹具。断言输入不变、输出冻结、重复计算等值 |
 
-## 7. 实施阶段与后续评审边界
+## 7. 第二阶段正式决策与优先级
 
-1. 设计复核通过后，根据本轮已确认的元数据、计划槽位及重跑选择规则新增统计数据类型和校验测试。
-2. 实现描述统计和排除清单，完成手算及真实 P0 接口测试。
-3. 实现配对、差值、区间及获批检验方法，验证缺失、退化等边界。
-4. 核对 Runner 和 Charts 接入边界并执行回归。正式策略实验须在各策略验收与获得对应批准后执行。
+核心功能优先。公式、样本资格、配对身份及数据正确性必须严格保证。低风险边界、额外诊断和非必要优化可后续处理，不反复进行大规模只读探针。获准开发后，各阶段完成主要测试即可推进，F 统一完成回归和必要的源码完整性核查。
 
-首期统计决策已正式确认。Wilcoxon、确认性实验的主指标、比较族及 Holm 校正留待后续评审。前轮调研实际读取了 [AGENTS.md](../../AGENTS.md)、[V1.2](../需求分析与系统架构设计报告.md) 相关条款、[采集设计](data-collector-metrics-design.md)、[Metrics 设计](metrics-design.md)、§1 的四份源码与[框架依赖清单](../framework/after.txt)。本轮只修订本报告，等待设计复核后再进入编码。
+| 决策 | 执行规则 |
+|---|---|
+| D1 独立文件 | 新增 `src/seat_sim/analysis/descriptive.py` 和 `tests/test_descriptive.py`。复用 `resolve_experiment(plan, records)`，保留第一阶段身份、配置授权、槽位、重跑选择与冲突处理，原源码和测试不动。 |
+| D2 指标身份 | 沿用 §2 的冻结 MetricKey 设计。本次核对 src 和 tests 尚无该类型，拟在 A 首次定义。指标名、窗口、等待分组与维度、单位及 definition_version 共同识别目标。 |
+| D3 互斥分类 | 正式选定数等于 SUCCESS、FAILED、INCOMPLETE、无 MetricsResult 的执行失败四项之和。仅 SUCCESS 再分为有效、缺失和无效。字段缺失或值为 None 计缺失，0 有效，NaN 和正负无穷无效。未执行槽位及未采用尝试单列，保留诊断，不重复计入正式失败数。 |
+| D4 隔离口径 | 单位、实际窗口或定义版本冲突时拒绝混合汇总，不自动换算或跨窗回退。 |
+| D5 均值区间 | 默认双侧 95% Student t。n=0 时均值、中位数、样本方差、标准差和区间均为 None。n=1 时仅均值和中位数有值。n≥2 且方差为零时直接返回 [均值, 均值] 并标注退化。正方差时才延迟加载 SciPy，缺失则区间为 None，附 SCIPY_UNAVAILABLE，保留描述量。记录 n、自由度、置信水平和方法，不替换统计方法。 |
+| D6 独立性 | 复用第一阶段 run_id 唯一性校验。不同策略合法共享 seed 和 demand_id。同一摘要内跨 comparison_id 检查运行或需求复用，不能仅凭 seed 相等判重。发现独立性歧义时报告冲突并停止该汇总，列出相关槽位与运行，不静默去重。 |
+
+公开入口沿用 §2。仅解析一次，从全部计划槽位按实验、用途、场景、策略、配置五字段分组，保留空组。仅正式选定的有效运行各贡献一个等权样本，不合并原始分子和分母。计划数等于选定数加未运行数，尝试数等于选定数加未采用尝试数。按分组键、槽位和运行编号稳定排序，输出冻结对象和元组。
+
+## 8. 阶段 A 接口提案（待确认）
+
+| 接口 | 契约 |
+|---|---|
+| `MetricKey(name, scope, unit, definition_version, *, wait_group=None, wait_dimension=None)` | 冻结、带 slots。前四项为非空字符串，scope 限 main、clearance、run。普通指标两个等待字段均为空。等待指标同时指定 WaitGroup.name 和 duration 或 additional_duration，后者仅限 clearance。 |
+| `SamplePoint(slot_id, identity, metric, value, numerator, denominator, sample_count)` | 冻结、带 slots。复用 RunIdentity 与 MetricKey，通过 identity.run_id 追溯。value 为有限数值，原分子、分母及样本数可空，仅供追溯。B 在筛选通过后构造。 |
+| `_extract_metric(result: MetricsResult, key: MetricKey) → MetricValue 或 None` | 内部纯函数。已知来源缺失返回 None。已有指标直接返回冻结对象，保留空值及 availability_reason。A 不筛选状态，不重算业务指标。 |
+| `MetricContractError(ValueError)` | 非法键、未知指标、重复匹配、版本、窗口或单位冲突时抛出，与第一阶段 PlanValidationError 分开。 |
+
+### 8.1 字段提取
+
+- 普通指标从 main.metrics、clearance.phase_metrics.metrics 或 run 中按 name 唯一匹配。只允许 Metrics 定义的名称与窗口组合。核对 definition_version、阶段对象的 phase 及指标单位。
+- 等待指标从对应阶段 waiting 按 wait_group 唯一定位，核对 WaitGroup.window，读取 duration 或 additional_duration。校验实际 MetricValue.name 和单位。完整时长名称与组名一致，清场新增量带 _clearance_part 后缀。汇总组与来源子组不相加。
+- 清场标量从 clearance.evacuation_minutes、clearance.observed_minutes 读取，单位 minutes。程序耗时按 run 下的 total_seconds、main_seconds、clearance_seconds 显式映射到 timing 同名字段，单位 seconds。
+- 标量用现有 MetricValue 只读适配，原值照录，分子、分母和内部样本数均为空。缺值时保留可用的 incomplete_reason 或 timing.error。已有阶段指标优先走唯一的普通指标路径，避免重复提取。
+
+### 8.2 阶段 A 专项测试
+
+| 编号 | 验收断言 |
+|---|---|
+| A01 | MetricKey、SamplePoint 拒绝字段重赋值，保留原运行身份及 run_id。 |
+| A02 | 利用率和占用率给定不同值，分别准确读取，保留分子、分母及内部样本数。 |
+| A03 | 同名指标在 main、clearance、run 取不同值，严格读取目标窗口。 |
+| A04 | 学生与等待段放弃率分别使用 student_ratio、segment_ratio，交换单位报错。 |
+| A05 | 首次、再次及 seated、abandoned、censored 各组独立匹配，不累加。 |
+| A06 | 清场跨界组完整时长与新增时长分别读取，主窗使用新增维度报错。 |
+| A07 | 疏散分钟与调度秒数准确映射，标量无虚构分母。 |
+| A08 | 来源缺失、值为 None 且有原因、有效零值可区分，不跨窗口补值。 |
+| A09 | 未知名称、非法窗口、等待参数缺一或维度非法时拒绝。 |
+| A10 | 单位、版本、实际 phase 或等待 window 冲突及重复匹配均报错。 |
+| A11 | 重复提取等值，原 MetricsResult 及嵌套记录保持不变。 |
+
+## 9. 第二阶段实施顺序
+
+| 阶段 | 主要交付与验证 |
+|---|---|
+| A | 冻结类型、指标键及字段提取，执行 §8.2。 |
+| B | 分组、正式筛选、排除记录与计数守恒。覆盖重跑、空组、失败分类、跨比较组需求复用和合法策略共享。 |
+| C | 均值、样本方差、样本标准差和中位数。核对 [1,2,3]、不同分母等权、空样本和单样本。 |
+| D | 双侧 Student t 区间和 SciPy 可选加载。核对 df=2 半宽约 2.484、退化区间及缺依赖。 |
+| E | 真实 P0 → Collector → MetricsResult → 第一阶段解析 → 摘要，验证乱序等值、输入不变及嵌套集合冻结。 |
+| F | 完整 pytest 回归、必要的 SHA-256 核对、实际日志与开发报告。 |
+
+本阶段不开发 Runner、Charts、配对比较或配对 t 检验，不执行正式实验。Wilcoxon、确认性实验的主要指标和 Holm 校正留待后续评审。
