@@ -1,5 +1,6 @@
 """Statistics A01～A11：真实 Metrics 数据类型的字段契约。"""
 
+import sys
 from copy import deepcopy
 from dataclasses import FrozenInstanceError, replace
 
@@ -372,3 +373,91 @@ def test_summary_determinism_isolation_and_frozen_input(result):
         main.mean = 10
     with pytest.raises(TypeError):
         main.samples[0] = main.samples[0]
+
+
+def interval_inputs(result, values):
+    slots = [planned(i) for i in range(len(values))]
+    records = []
+    for slot, value in zip(slots, values):
+        item = MetricValue("completed_students", value, value, None, None, "students")
+        records.append(attempt(slot, replace(result, run=(item,))))
+    if not slots:
+        slots.append(replace(planned(0), selected_run_id=None))
+    return records, key("completed_students", "run", "students"), ExperimentPlan(slots)
+
+
+@pytest.mark.parametrize("values, df, reason", [
+    ([], None, "NO_SAMPLES"), ([4], 0, "INSUFFICIENT_SAMPLES"),
+])
+def test_interval_insufficient_samples(result, values, df, reason):
+    records, target, plan = interval_inputs(result, values)
+    (summary,) = summarize_runs(records, target, plan=plan)
+    assert summary.confidence_interval is None and summary.interval_reason == reason
+    assert summary.degrees_of_freedom == df and summary.standard_error is None
+    assert not summary.interval_degenerate
+
+
+@pytest.mark.parametrize("values, critical, half_width", [
+    ([1, 3], 12.7062047364, 12.7062047364),
+    ([1, 2, 3], 4.3026527297, 2.4841377117),
+])
+def test_real_student_t_interval(result, values, critical, half_width):
+    pytest.importorskip("scipy.stats")
+    records, target, plan = interval_inputs(result, values)
+    (summary,) = summarize_runs(records, target, plan=plan)
+    assert summary.interval_method == "student_t_two_sided"
+    assert summary.confidence_level == 0.95 and summary.interval_reason is None
+    assert summary.degrees_of_freedom == len(values) - 1
+    assert summary.critical_value == pytest.approx(critical)
+    assert summary.standard_error == pytest.approx(half_width / critical)
+    assert summary.confidence_interval == pytest.approx((2 - half_width, 2 + half_width))
+    assert summary.confidence_interval[0] <= summary.confidence_interval[1]
+    assert (summary,) == summarize_runs(records, target, plan=plan)
+    assert (summary,) == summarize_runs(reversed(records), target,
+                                       plan=ExperimentPlan(reversed(plan.slots)))
+    with pytest.raises(FrozenInstanceError):
+        summary.confidence_level = 0.9
+    with pytest.raises(TypeError):
+        summary.confidence_interval[0] = 0
+
+
+def test_custom_confidence_level(result):
+    pytest.importorskip("scipy.stats")
+    records, target, plan = interval_inputs(result, [1, 3])
+    (summary,) = summarize_runs(records, target, plan=plan, confidence_level=0.90)
+    assert summary.confidence_level == 0.90
+    assert summary.confidence_interval == pytest.approx((-4.313751515, 8.313751515))
+
+
+@pytest.mark.parametrize("value", [0, 5])
+def test_degenerate_interval_without_scipy(result, monkeypatch, value):
+    monkeypatch.setitem(sys.modules, "scipy.stats", None)
+    records, target, plan = interval_inputs(result, [value, value])
+    (summary,) = summarize_runs(records, target, plan=plan)
+    assert summary.confidence_interval == (value, value)
+    assert summary.interval_degenerate and summary.standard_error == 0
+    assert summary.interval_reason is None and summary.critical_value is None
+
+
+def test_missing_scipy_preserves_statistics(result, monkeypatch):
+    monkeypatch.setitem(sys.modules, "scipy.stats", None)
+    records, target, plan = interval_inputs(result, [1, 2, 3])
+    (summary,) = summarize_runs(records, target, plan=plan)
+    assert (summary.n, summary.mean, summary.variance, summary.std, summary.median) == (3, 2, 1, 1, 2)
+    assert summary.confidence_interval is None and summary.interval_reason == "SCIPY_UNAVAILABLE"
+    assert summary.degrees_of_freedom == 2 and summary.critical_value is None
+
+
+@pytest.mark.parametrize("level", [0, 1, -0.5, 1.5, True, "0.95", None, float("nan"), float("inf")])
+def test_invalid_level_even_with_empty_plan(level):
+    with pytest.raises(ValueError, match="confidence_level"):
+        summarize_runs([], key(), plan=ExperimentPlan(()), confidence_level=level)
+
+
+@pytest.mark.parametrize("critical", [-1.0, float("inf")])
+def test_invalid_quantile_cannot_produce_reversed_interval(result, monkeypatch, critical):
+    scipy_stats = pytest.importorskip("scipy.stats")
+    monkeypatch.setattr(scipy_stats.t, "ppf", lambda q, df: critical)
+    records, target, plan = interval_inputs(result, [1, 3])
+    (summary,) = summarize_runs(records, target, plan=plan)
+    assert summary.confidence_interval is None and summary.interval_reason == "NUMERICAL_ERROR"

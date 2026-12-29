@@ -3,7 +3,7 @@
 import statistics as stats
 from collections import Counter, defaultdict
 from collections.abc import Iterable
-from dataclasses import KW_ONLY, dataclass
+from dataclasses import KW_ONLY, dataclass, field
 from enum import StrEnum
 from math import isfinite, sqrt
 
@@ -338,6 +338,11 @@ def prepare_samples(records: Iterable[ExperimentRecord], metric: MetricKey, *,
     return tuple(_prepare_group(key, metric, groups[key]) for key in sorted(groups))
 
 
+def _validate_level(level: float) -> None:
+    if type(level) not in (float, int) or not 0 < level < 1:
+        raise ValueError("confidence_level 必须是 0 与 1 之间的有限实数")
+
+
 @dataclass(frozen=True, slots=True)
 class DescriptiveSummary(SampleGroup):
     """保留原分组、样本与排除证据的运行间描述统计。"""
@@ -346,13 +351,60 @@ class DescriptiveSummary(SampleGroup):
     variance: Number | None
     std: float | None
     median: Number | None
+    confidence_level: float = 0.95
+    confidence_interval: tuple[Number, Number] | None = field(init=False, default=None)
+    interval_reason: str | None = field(init=False, default=None)
+    interval_method: str = field(init=False, default="student_t_two_sided")
+    critical_value: float | None = field(init=False, default=None)
+
+    def __post_init__(self) -> None:
+        SampleGroup.__post_init__(self)
+        _validate_level(self.confidence_level)
+        if self.n < 2:
+            reason = "NO_SAMPLES" if self.n == 0 else "INSUFFICIENT_SAMPLES"
+            object.__setattr__(self, "interval_reason", reason)
+            return
+        if self.interval_degenerate:
+            object.__setattr__(self, "confidence_interval", (self.mean, self.mean))
+            return
+
+        # 仅正方差样本需要分位数，缺少可选依赖时保留全部描述统计。
+        try:
+            from scipy.stats import t
+        except ImportError:
+            object.__setattr__(self, "interval_reason", "SCIPY_UNAVAILABLE")
+            return
+
+        critical = float(t.ppf((1 + self.confidence_level) / 2, self.degrees_of_freedom))
+        if not isfinite(critical) or critical <= 0:
+            object.__setattr__(self, "interval_reason", "NUMERICAL_ERROR")
+            return
+        half_width = critical * self.standard_error
+        lower, upper = self.mean - half_width, self.mean + half_width
+        if not (isfinite(lower) and isfinite(upper) and lower <= upper):
+            object.__setattr__(self, "interval_reason", "NUMERICAL_ERROR")
+            return
+        object.__setattr__(self, "critical_value", critical)
+        object.__setattr__(self, "confidence_interval", (lower, upper))
 
     @property
     def n(self) -> int:
         return self.counts.valid_count
 
+    @property
+    def degrees_of_freedom(self) -> int | None:
+        return self.n - 1 if self.n else None
 
-def _summarize_group(group: SampleGroup) -> DescriptiveSummary:
+    @property
+    def interval_degenerate(self) -> bool:
+        return self.n >= 2 and self.variance == 0
+
+    @property
+    def standard_error(self) -> float | None:
+        return self.std / sqrt(self.n) if self.n >= 2 else None
+
+
+def _summarize_group(group: SampleGroup, confidence_level: float = 0.95) -> DescriptiveSummary:
     # 每次有效运行只贡献一个值，原运行的分子、分母和内部样本数仅用于追溯。
     values = tuple(point.value for point in group.samples)
     variance = stats.variance(values) if len(values) >= 2 else None
@@ -363,11 +415,13 @@ def _summarize_group(group: SampleGroup) -> DescriptiveSummary:
         variance=variance,
         std=sqrt(variance) if variance is not None else None,
         median=stats.median(values) if values else None,
+        confidence_level=confidence_level,
     )
 
 
 def summarize_runs(records: Iterable[ExperimentRecord], metric: MetricKey, *,
-                   plan: ExperimentPlan) -> tuple[DescriptiveSummary, ...]:
+                   plan: ExperimentPlan, confidence_level: float = 0.95) -> tuple[DescriptiveSummary, ...]:
     """按阶段 B 的确定顺序汇总单项指标，保留无有效样本的计划组。"""
+    _validate_level(confidence_level)
     groups = prepare_samples(records, metric, plan=plan)
-    return tuple(_summarize_group(group) for group in groups)
+    return tuple(_summarize_group(group, confidence_level) for group in groups)

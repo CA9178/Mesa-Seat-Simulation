@@ -1,4 +1,28 @@
-# Statistics 第二阶段 A、B、C 开发报告
+# Statistics 第二阶段 A、B、C、D 开发报告
+
+## 阶段 D 双侧 Student t 均值置信区间
+
+`summarize_runs(records, metric, *, plan, confidence_level=0.95)` 保留原调用方式。即使计划为空也拒绝非数值、布尔值及不在 (0,1) 内的置信水平。冻结摘要以 confidence_interval 保存上下界元组或 None，并提供 confidence_level、interval_method、degrees_of_freedom、standard_error、critical_value、interval_degenerate 和 interval_reason。
+
+沿用 C 的等权均值和样本标准差。n≥2、方差为正时延迟导入 scipy.stats.t，使用 ppf((1+置信水平)/2, n−1) 乘以 std/√n 得到半宽，均值分别减、加半宽得到端点，不截断。n=0、1 分别标记 NO_SAMPLES、INSUFFICIENT_SAMPLES。零方差直接返回 (均值, 均值)。SciPy 导入失败标记 SCIPY_UNAVAILABLE，保留描述统计。非正或非有限临界值、非有限或反转端点标记 NUMERICAL_ERROR。
+
+### D 实测
+
+按 A 的两条命令从项目根目录执行。[专项日志](p0-descriptive-d-unit.log) 54 passed in 1.41s，含 A～C 原有 35 项与新增 19 项。[完整回归日志](p0-descriptive-d.log) 302 passed in 1.59s，原基线 283 项全部通过。两份日志按现有 Git 规则留在本地。
+
+- 本机 SciPy 1.18.1，默认 95% 双侧区间手算对照通过。[1,3] 的 df=1，半宽约 12.706205。[1,2,3] 的 df=2，临界值约 4.302653，区间约 (−0.484138, 4.484138)。另核对 90% 区间、乱序、重复及冻结输出。
+- 模拟 scipy.stats 无法导入，验证正方差降级及全零、恒为 5 的退化区间。另覆盖无样本、单样本、非法水平和异常临界值。未修改依赖，未执行正式实验。
+
+### D 完整性核对
+
+10 个原有源码文件和 test_statistics.py 的开发前后 SHA-256 与 A 表一致。两个扩展文件开发前与 C 表一致。A、B 定义区按 C 表方法复算仍为 6fe8b2f4dd58dcfab2c94a7a9ce3959c3a765463497aaf3301d00e25ed2fd4f9。
+
+阶段 C 的 DescriptiveSummary、_summarize_group 和 summarize_runs 为传递置信水平及生成区间做了扩展。与 HEAD 对比，剔除新增 confidence_level 关键字后，_summarize_group 函数体的 AST SHA-256 均为 313d1d9249f2fa943047f7cb291865d0c19b8b222bf21dc026bbd9153a19abb2。A～C 既有测试定义的 AST SHA-256 均为 417d3159ec90e628ebd018d3cc23095b173d88b5554674ae2bd7d8f8bdd51784。
+
+| 文件 | 阶段 D 完成后全文件 SHA-256 |
+|---|---|
+| descriptive.py | 4976C5BC15FCE33703048906EFC0555BEBBFE4F228AA35FDE90E80D4265D6B10 |
+| test_descriptive.py | 43DD96502E978850AA72E1AB4B26C45857847E56B766F031CAA42FF68F0B895A |
 
 ## 阶段 C 描述统计
 
