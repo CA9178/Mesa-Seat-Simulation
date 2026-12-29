@@ -3,9 +3,11 @@
 import sys
 from copy import deepcopy
 from dataclasses import FrozenInstanceError, replace
+from unittest.mock import patch
 
 import pytest
 
+from seat_sim.analysis.collector import SimulationDataCollector
 from seat_sim.analysis.descriptive import (
     DemandReuseError, ExclusionReason, MetricContractError, MetricKey, SamplePoint,
     SummaryCounts, _extract_metric, prepare_samples,
@@ -13,13 +15,14 @@ from seat_sim.analysis.descriptive import (
 )
 from seat_sim.analysis.metrics import (
     ClearanceMetrics, MetricsResult, MetricValue, PhaseMetrics, RunStatus,
-    TimingMetrics, WaitGroup,
+    TimingMetrics, WaitGroup, compute_metrics,
 )
 from seat_sim.analysis.statistics import (
     ExecutionDiagnostic, ExpectedSlot, ExperimentPlan, ExperimentRecord, PairKey,
-    PlanValidationError, RunIdentity,
+    PlanValidationError, RunIdentity, resolve_experiment,
 )
-from seat_sim.simulation.model import Failure
+from seat_sim.simulation.model import Arrival, Failure, StudyRoomModel
+from seat_sim.simulation.seat import SeatState
 
 
 def key(name="utilization_rate", scope="main", unit="ratio", **kwargs):
@@ -461,3 +464,171 @@ def test_invalid_quantile_cannot_produce_reversed_interval(result, monkeypatch, 
     records, target, plan = interval_inputs(result, [1, 3])
     (summary,) = summarize_runs(records, target, plan=plan)
     assert summary.confidence_interval is None and summary.interval_reason == "NUMERICAL_ERROR"
+
+
+def real_trial(slot, arrivals, *, policy=None, run_id=None, fail=False):
+    """由同一计划身份驱动仿真和归档，直接使用真实计算结果。"""
+    pair = slot.pair_key
+    rid = run_id or slot.selected_run_id
+    model = StudyRoomModel(scenario_id=pair.scenario_id, seed=pair.seed, rows=1, columns=1,
+                           T=4, L=2, arrivals=arrivals, departure_policy=policy)
+    collector = SimulationDataCollector(rid)
+    model.initialize()
+    collector.capture(model)
+    if fail:
+        with patch.object(model, "check_consistency", side_effect=RuntimeError("integration fault")):
+            with pytest.raises(RuntimeError, match="integration fault"):
+                model.advance_one_minute()
+    else:
+        while model.running:
+            model.advance_one_minute()
+    data = collector.finalize(model)
+    assert data.intervals == tuple(model.intervals)
+    metrics = compute_metrics(data)
+    identity = RunIdentity(rid, pair.experiment_id, pair.comparison_id, slot.purpose,
+                           pair.scenario_id, slot.strategy_id, pair.seed, pair.demand_id,
+                           slot.config_id)
+    assert data.run_id == metrics.run_id == identity.run_id == rid
+    return model, data, ExperimentRecord(slot.slot_id, identity, metrics)
+
+
+def test_real_identity_and_frozen_chain():
+    slot = planned(1)
+    model, data, record = real_trial(slot, [Arrival("A", 0, 2, 4)])
+    plan = ExperimentPlan((slot,))
+    (row,) = resolve_experiment(plan, [record]).slots
+    assert row.selected is record and record.metrics.status is RunStatus.SUCCESS
+    assert record.identity.pair_key == PairKey("e", "c", "room", 1, "d1")
+    assert _extract_metric(record.metrics, key()).value == 0.5
+    (group,) = prepare_samples([record], key(), plan=plan)
+    (summary,) = summarize_runs([record], key(), plan=plan)
+    assert group.samples == summary.samples and summary.samples[0].identity == record.identity
+    assert summary.mean == 0.5 and summary.n == 1
+    with pytest.raises(FrozenInstanceError):
+        data.intervals[0].snapshot.seats[0].state = SeatState.FREE
+    with pytest.raises(FrozenInstanceError):
+        record.metrics.main.metrics[0].value = 1
+    with pytest.raises(FrozenInstanceError):
+        summary.samples[0].value = 1
+    assert tuple(model.intervals) == data.intervals
+
+
+def test_real_outcomes_and_explicit_retry():
+    slots = [planned(i) for i in (1, 2, 3)]
+    demand = [Arrival("A", 0, 2, 4)]
+    _, data, history = real_trial(slots[0], demand, run_id="prior", fail=True)
+    assert data.failure.stage == 8 and len(data.intervals) == 1
+    _, _, success = real_trial(slots[0], demand)
+    _, _, failed = real_trial(slots[1], demand, fail=True)
+    _, _, incomplete = real_trial(slots[2], [Arrival("A", 0, 10, 4)])
+    assert failed.metrics.status is RunStatus.FAILED
+    assert incomplete.metrics.status is RunStatus.INCOMPLETE and incomplete.metrics.main is not None
+    records = [history, success, failed, incomplete]
+    plan = ExperimentPlan(slots)
+    resolution = resolve_experiment(plan, records)
+    assert resolution.slots[0].selected is success
+    assert all(r.identity.pair_key == s.pair_key
+               for s, r in zip(slots, (success, failed, incomplete), strict=True))
+    (group,) = prepare_samples(records, key(), plan=plan)
+    (summary,) = summarize_runs(records, key(), plan=plan)
+    assert group.counts == summary.counts == SummaryCounts(3, 4, 3, 0, 1, 1, 1, 1, 0, 1, 0, 0)
+    assert [p.identity.run_id for p in summary.samples] == ["r1"]
+    old, fault, limit = summary.exclusions
+    assert (old.run_id, old.reason, old.status) == ("prior", ExclusionReason.NOT_SELECTED, RunStatus.FAILED)
+    assert "integration fault" in old.detail and "stage=8" in fault.detail
+    assert fault.reason is ExclusionReason.FAILED and limit.reason is ExclusionReason.INCOMPLETE
+    assert limit.detail == incomplete.metrics.clearance.incomplete_reason
+    selected_failure = ExperimentPlan([replace(slots[0], selected_run_id="prior"), *slots[1:]])
+    (empty,) = summarize_runs(records, key(), plan=selected_failure)
+    assert empty.n == 0 and empty.counts.failed_count == 2 and empty.mean is None
+
+
+def test_real_two_metrics_from_minute_records():
+    # 第一分钟结束时尚未完成的学生暂离，分钟 2 返回。
+    def policy(t, student, rng):
+        return 2 if t == 1 else None
+
+    slots = [planned(i) for i in (1, 2, 3)]
+    plan = ExperimentPlan(slots)
+    records = []
+    occupied, held, free = SeatState.OCCUPIED, SeatState.HELD, SeatState.FREE
+    expected = [(occupied, free, free, free), (occupied, held, occupied, free),
+                (occupied, held, occupied, occupied)]
+    for minutes, slot in enumerate(slots, 1):
+        model, _, record = real_trial(slot, [Arrival("A", 0, minutes, 4)], policy=policy)
+        states = tuple(m.snapshot.seats[0].state for m in model.intervals if m.phase == "main")
+        assert states == expected[minutes - 1]
+        assert record.metrics.status is RunStatus.SUCCESS
+        records.append(record)
+
+    # 手算 df=2，t*=4.30265273。原始比例的区间不截断。
+    cases = [
+        (key(), (1, 2, 3), 0.5, 1/16, 0.25, 0.5, (-0.121034428, 1.121034428)),
+        (key("occupancy_rate"), (1, 3, 4), 2/3, 7/48, 0.381881308, 0.75,
+         (-0.281979092, 1.615312425)),
+    ]
+    for target, nums, mean, variance, std, median, bounds in cases:
+        (group,) = prepare_samples(records, target, plan=plan)
+        assert [(p.numerator, p.denominator, p.value) for p in group.samples] == [
+            (num, 4, num / 4) for num in nums
+        ]
+        (summary,) = summarize_runs(records, target, plan=plan)
+        assert summary.samples == group.samples and summary.n == 3
+        assert (summary.mean, summary.variance, summary.std, summary.median) == pytest.approx(
+            (mean, variance, std, median)
+        )
+        if summary.interval_reason == "SCIPY_UNAVAILABLE":
+            assert summary.confidence_interval is None
+        else:
+            assert summary.degrees_of_freedom == 2 and summary.confidence_level == 0.95
+            assert summary.confidence_interval == pytest.approx(bounds)
+
+
+def test_real_waiting_equal_weights_zero_and_missing():
+    slots = [planned(i) for i in (1, 2, 3)]
+    arrivals = [Arrival("A", 0, 2, 4)]
+    demands = [arrivals, [*arrivals, Arrival("B", 1, 1, 4)], []]
+    records = [real_trial(s, d)[2] for s, d in zip(slots, demands, strict=True)]
+    plan = ExperimentPlan(slots)
+    (waiting,) = summarize_runs(records, key("average_waiting_time", unit="minutes"), plan=plan)
+    assert [(p.value, p.denominator) for p in waiting.samples] == [(0, 1), (0.5, 2)]
+    assert waiting.mean == 0.25 and waiting.counts.missing_count == 1
+    assert waiting.exclusions[0].run_id == "r3" and waiting.exclusions[0].detail == "no_samples"
+    (usage,) = summarize_runs(records, key(), plan=plan)
+    assert usage.n == 3 and usage.samples[-1].value == 0
+
+
+def test_real_nonfinite_fault_is_metric_local():
+    slot = planned(1)
+    _, _, record = real_trial(slot, [Arrival("A", 0, 1, 4)])
+    # 正常 Metrics 不产生 NaN，仅在真实结果的独立副本注入单字段故障。
+    main = record.metrics.main
+    items = tuple(replace(m, value=float("nan")) if m.name == "utilization_rate" else m
+                  for m in main.metrics)
+    damaged = replace(record, metrics=replace(record.metrics, main=replace(main, metrics=items)))
+    plan = ExperimentPlan((slot,))
+    (excluded,) = summarize_runs([damaged], key(), plan=plan)
+    assert excluded.n == 0 and excluded.counts.invalid_count == 1
+    assert excluded.exclusions[0].reason is ExclusionReason.NON_FINITE
+    (valid,) = summarize_runs([damaged], key("occupancy_rate"), plan=plan)
+    assert valid.n == 1 and valid.mean == _extract_metric(record.metrics, key()).value == 0.25
+
+
+def test_real_replay_and_random_stream_isolation():
+    slot = planned(17)
+    arrivals = [Arrival(i, 0, 2, 6) for i in range(3)]
+    model, data, record = real_trial(slot, arrivals)
+    streams = (model._demand_rng, model._behavior_rng, model._selection_rng)
+    before = tuple(rng.getstate() for rng in streams)
+    plan = ExperimentPlan((slot,))
+    summary = summarize_runs([record], key(), plan=plan)
+    assert tuple(rng.getstate() for rng in streams) == before
+    # 队列按分钟派生临时随机流，比较完整队序、分配记录及四个初始种子。
+    other, replay, repeated = real_trial(slot, arrivals, run_id="replay")
+    assert dict(data.random_seeds) == dict(model.random_seeds) == dict(other.random_seeds)
+    assert replace(replay, run_id=data.run_id) == data
+    assert replace(repeated.metrics, run_id=data.run_id) == record.metrics
+    replay_plan = ExperimentPlan((replace(slot, selected_run_id="replay"),))
+    (second,) = summarize_runs([repeated], key(), plan=replay_plan)
+    assert second.samples[0].value == summary[0].samples[0].value
+    assert summary == summarize_runs([record], key(), plan=plan)

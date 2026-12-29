@@ -1,4 +1,44 @@
-# Statistics 第二阶段 A、B、C、D 开发报告
+# Statistics 第二阶段 A～E 开发报告
+
+## 阶段 E 真实模块集成
+
+仅扩展 [test_descriptive.py](../../tests/test_descriptive.py)，不修改业务实现。测试夹具 real_trial 用计划中的场景、种子和显式运行编号创建真实 StudyRoomModel 与 SimulationDataCollector，初始化后 capture，停止后 finalize。逐次对比 Model 与 RunData 的区间记录，调用 compute_metrics，将原结果封装为 ExperimentRecord，经过 resolve_experiment、prepare_samples 和 summarize_runs 验证身份与样本。以下小规模参数仅用于测试。
+
+### 从原始分钟记录手算
+
+单座 T=4、L=2，学生在 0 到达，分别学习 1、2、3 分钟。分钟 1 尚未完成者暂离，分钟 2 返回。每行按时间顺序核对四个主窗区间的座位状态。
+
+| 运行 | [0,1) | [1,2) | [2,3) | [3,4) | 利用率 | 占用率 |
+|---|---|---|---|---|---:|---:|
+| r1 | 在座 | 空闲 | 空闲 | 空闲 | 1/4 | 1/4 |
+| r2 | 在座 | 保留 | 在座 | 空闲 | 2/4 | 3/4 |
+| r3 | 在座 | 保留 | 在座 | 在座 | 3/4 | 4/4 |
+
+三次运行等权，利用率只计在座，占用率另计保留。平方离差和分别为 1/8 和 7/24，除以 2 得样本方差。df=2，双侧 95% 临界值 4.30265273，半宽为临界值乘以标准差再除以 √3。逐项断言通过，未截断比例区间。
+
+| 指标 | 均值 | 方差 | 标准差 | 中位数 | 95% 区间 |
+|---|---:|---:|---:|---:|---|
+| 利用率 | 0.5 | 1/16 | 0.25 | 0.5 | [−0.121034428, 1.121034428] |
+| 占用率 | 2/3 | 7/48 | 0.381881308 | 0.75 | [−0.281979092, 1.615312425] |
+
+### 新增测试与隔离结果
+
+| 测试（省略 test_real_） | 实际结果 |
+|---|---|
+| identity_and_frozen_chain | 运行编号、五字段键、冻结快照、指标及正式样本一致。 |
+| outcomes_and_explicit_retry | 3 槽位 4 次尝试，正式成功、失败、未完成各 1 次。第八阶段注入故障，失败历史可追溯。改选历史失败后有效数为 0。 |
+| two_metrics_from_minute_records | 原始状态、逐次分子分母、四项描述量及区间均符合上表。 |
+| waiting_equal_weights_zero_and_missing | 等待均值 0/1 与 1/2 等权得到 0.25。零到达运行的等待均值缺失，但利用率 0 有效。 |
+| nonfinite_fault_is_metric_local | 正常仿真未产生 NaN。在真实结果副本的利用率字段注入 NaN，仅排除该指标，占用率仍为 0.25。 |
+| replay_and_random_stream_isolation | 统计前后需求、行为、选座三个持久随机流状态一致。队列按分钟派生临时流，通过四个初始种子和完整重放记录核对。两次物理运行仅归一化 run_id 后比较 RunData 和 MetricsResult。 |
+
+### 实测与完整性
+
+按 A 的根目录命令执行。[专项日志](p0-descriptive-e-unit.log) 60 passed in 1.44s。[完整日志](p0-descriptive-e.log) 308 passed in 1.62s，原基线 302 项全部通过。日志受现有 Git 忽略规则管理。
+
+开发前后 11 个业务与分析源码文件及 test_statistics.py 全文件 SHA-256 均一致。descriptive.py 保持 D 表中的 4976C5BC15FCE33703048906EFC0555BEBBFE4F228AA35FDE90E80D4265D6B10。与 HEAD 对比，原 35 个测试及辅助函数定义的 AST SHA-256 均为 ee22827cbe86304f52a4ebdebaab02b7d80c172a4b83eabcd5cf615e4935e569。test_descriptive.py 扩展后全文件 SHA-256 为 257F4FB2A39BA8D65E99A7B1AEC2A270E7E4116D04755D74594F8BA3B841FFD8。
+
+本轮未发现需要修复的业务问题。未执行正式实验，未进入 F。
 
 ## 阶段 D 双侧 Student t 均值置信区间
 
