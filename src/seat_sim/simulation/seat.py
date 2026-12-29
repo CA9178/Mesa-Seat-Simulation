@@ -64,3 +64,7 @@ class Seat:
         # P0 暂离时暂停学习且不超时释放，只有实际在座者能完成学习。
         self._require_owner(student_id, SeatState.OCCUPIED)
         return replace(self, state=SeatState.FREE, student_id=None)
+
+    def expire_hold(self, student_id: Identifier) -> Seat:
+        self._require_owner(student_id, SeatState.HELD)
+        return replace(self, state=SeatState.FREE, student_id=None)

@@ -1,4 +1,4 @@
-"""串行 P0 实验运行器。运行选择和统计口径沿用已验收的分析模块。"""
+"""串行多策略实验运行器。运行选择和统计口径沿用已验收的分析模块。"""
 
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass, replace
@@ -10,7 +10,7 @@ from ..analysis.collector import RunData, SimulationDataCollector
 from ..analysis.descriptive import DescriptiveSummary, MetricKey, summarize_runs
 from ..analysis.metrics import compute_metrics
 from ..analysis.statistics import (
-    ExecutionDiagnostic, ExpectedSlot, ExperimentPlan, ExperimentRecord, PairKey,
+    ConfigurationApproval, ExecutionDiagnostic, ExpectedSlot, ExperimentPlan, ExperimentRecord, PairKey,
     RunIdentity, resolve_experiment,
 )
 from ..config import ExperimentConfig, ScenarioConfig, fingerprint, validate_config
@@ -44,7 +44,12 @@ def build_plan(config: ExperimentConfig) -> ExperimentPlan:
                            seed, scenario.demand_id(seed))
             slots.append(ExpectedSlot(_slot_id(pair, scenario.strategy_id), pair,
                                       config.purpose, scenario.strategy_id, cid))
-    plan = ExperimentPlan(tuple(slots))
+    # ExperimentConfig 已逐字段核对同场景的共同条件。仅授权已实现的两个差异字段。
+    approvals = ()
+    if len({s.scenario_id for s in config.scenarios}) < len(config.scenarios):
+        approvals = (ConfigurationApproval(config.experiment_id, config.comparison_id,
+                                           ("strategy_id", "holding_limit_minutes")),)
+    plan = ExperimentPlan(tuple(slots), approvals)
     resolve_experiment(plan, ())
     return plan
 
@@ -58,15 +63,17 @@ def _check_slot(scenario: ScenarioConfig, slot: ExpectedSlot) -> None:
 
 
 def run_one(scenario: ScenarioConfig, slot: ExpectedSlot, *, run_id: str | None = None,
-            clock_ns: Callable[[], int] = perf_counter_ns) -> RunOutcome:
+            clock_ns: Callable[[], int] = perf_counter_ns,
+            _replay: RunOutcome | None = None) -> RunOutcome:
     """独立运行一次。调用方可预先指定物理编号，默认分配新的 UUID。"""
     _check_slot(scenario, slot)
     pair = slot.pair_key
     rid = str(uuid4()) if run_id is None else run_id
     identity = RunIdentity(rid, pair.experiment_id, pair.comparison_id, slot.purpose,
                            pair.scenario_id, slot.strategy_id, pair.seed, pair.demand_id,
-                           slot.config_id)
-    return _execute(scenario, slot.slot_id, identity, clock_ns)
+                           slot.config_id, strategy_version=scenario.strategy_version,
+                           behavior_version=scenario.effective_behavior_version)
+    return _execute(scenario, slot.slot_id, identity, clock_ns, _replay)
 
 
 def _execute(scenario: ScenarioConfig, slot_id: str, identity: RunIdentity,
@@ -103,7 +110,11 @@ def _execute(scenario: ScenarioConfig, slot_id: str, identity: RunIdentity,
         model = StudyRoomModel(
             scenario_id=scenario.scenario_id, seed=identity.seed, rows=scenario.rows,
             columns=scenario.columns, T=scenario.T, L=scenario.L, arrivals=demand,
-            departure_policy=make_departure_policy(scenario.absence),
+            policy=scenario.policy,
+            departure_policy=make_departure_policy(
+                scenario.absence, behavior_version=identity.behavior_version,
+                scenario_id=identity.scenario_id, demand_id=identity.demand_id, seed=identity.seed,
+            ),
         )
         seeds = tuple(model.random_seeds.items())
         stage = "capture_initial"
@@ -159,12 +170,18 @@ def run_batch(config: ExperimentConfig, *, slot_ids: Iterable[str] | None = None
     slots = tuple(replace(s, selected_run_id=str(uuid4())) if s.slot_id in requested else s
                   for s in plan.slots)
     selected_plan = replace(plan, slots=slots)
-    scenarios = {s.scenario_id: s for s in config.scenarios}
+    scenarios = {(s.scenario_id, s.strategy_id): s for s in config.scenarios}
+    # 同一配对身份只生成一次成功的外生需求，后续策略重放不可变元组。
+    shared = {}
     outcomes = []
     for slot in slots:
         if slot.selected_run_id is not None:
-            scenario = scenarios[slot.pair_key.scenario_id]
-            outcomes.append(run_one(scenario, slot, run_id=slot.selected_run_id, clock_ns=clock_ns))
+            scenario = scenarios[slot.pair_key.scenario_id, slot.strategy_id]
+            outcome = run_one(scenario, slot, run_id=slot.selected_run_id, clock_ns=clock_ns,
+                              _replay=shared.get(slot.pair_key))
+            outcomes.append(outcome)
+            if outcome.arrivals is not None and outcome.demand_digest is not None:
+                shared.setdefault(slot.pair_key, outcome)
     return BatchResult(config, selected_plan, tuple(outcomes))
 
 
@@ -181,12 +198,12 @@ def rerun(batch: BatchResult, slot_id: str, *,
     slot = _find_slot(batch, slot_id)
     if slot.selected_run_id is None:
         raise ValueError("未执行槽位没有可重跑的尝试")
-    scenario = next(s for s in batch.config.scenarios if s.scenario_id == slot.pair_key.scenario_id)
+    scenario = next(s for s in batch.config.scenarios
+                    if s.scenario_id == slot.pair_key.scenario_id and s.strategy_id == slot.strategy_id)
     _check_slot(scenario, slot)
-    history = [o for o in batch.outcomes if o.record.slot_id == slot_id]
-    replay = next((o for o in history if o.arrivals is not None), None)
-    identity = replace(history[0].record.identity, run_id=str(uuid4()))
-    extra = _execute(scenario, slot_id, identity, clock_ns, replay)
+    replay = next((o for o in batch.outcomes if o.record.identity.pair_key == slot.pair_key
+                   and o.arrivals is not None and o.demand_digest is not None), None)
+    extra = run_one(scenario, slot, clock_ns=clock_ns, _replay=replay)
     return replace(batch, outcomes=(*batch.outcomes, extra))
 
 

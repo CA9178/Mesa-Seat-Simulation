@@ -122,11 +122,30 @@ class StudentAgent(Agent):
 
     def return_from_away(self, current_time: int) -> None:
         self._require(StudentState.AWAY)
+        if not self.has_seat:
+            raise ValueError("已失座，返回后必须重新申请")
         _check_integer(current_time, "返回时间", self.return_time)
         self.away_start_time = self.return_time = None
         # 原座返回不产生等待段，直接以返回时刻作为下个学习区间的起点。
         self._last_study_boundary = current_time
         self.state = StudentState.LEARNING
+
+    def lose_hold(self, current_time: int) -> None:
+        """撤销座权，保留返回时刻和剩余学习量。"""
+        self._require(StudentState.AWAY)
+        _check_integer(current_time, "释放时刻", self.away_start_time)
+        if not self.has_seat or current_time > self.return_time:
+            raise ValueError("没有可释放的暂离座位")
+        self.seat_id = None
+
+    def return_to_waiting(self, current_time: int) -> None:
+        self._require(StudentState.AWAY)
+        _check_integer(current_time, "返回时刻", self.return_time)
+        if self.has_seat or current_time != self.return_time:
+            raise ValueError("必须在失座后的实际返回时刻重新申请")
+        self.away_start_time = self.return_time = None
+        self.wait_start_time = current_time
+        self.state = StudentState.WAITING
 
     def current_wait_duration(self, current_time: int) -> int:
         """只读截尾查询，观察窗口结束时不关闭等待段。"""

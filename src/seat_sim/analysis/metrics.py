@@ -1,4 +1,4 @@
-"""从已经发布的 P0 冻结记录复算单次运行指标。"""
+"""从已发布的冻结记录复算单次运行指标。"""
 
 from collections import Counter
 from collections.abc import Callable
@@ -193,6 +193,12 @@ def _validate_snapshot(snapshot: Snapshot, capacity: int) -> None:
         if sid in waiting:
             if student.seat_id is not None or student.wait_start_time != queue[sid].enqueue_time:
                 raise ValueError("等待学生的座位或等待起点不一致")
+        elif student.state is StudentState.AWAY and student.seat_id is None:
+            # P1 到期只收回座权。T 的步骤 1 快照也可能恰好处于返回边界。
+            if (student.away_start_time is None or student.return_time is None
+                    or not student.away_start_time <= snapshot.minute <= student.return_time
+                    or student.wait_start_time is not None):
+                raise ValueError("失座暂离学生的时间或等待状态不一致")
         elif sid not in owners:
             raise ValueError("活动学生缺少对应座位")
 
@@ -379,7 +385,8 @@ def _validate_events_and_exits(data: RunData) -> tuple[set[Identifier], dict[Pha
     return arrivals, counts
 
 
-def _outcome_metrics(counts: Counter, facts: tuple[_Wait, ...], arrivals: int) -> tuple[MetricValue, ...]:
+def _outcome_metrics(counts: Counter, facts: tuple[_Wait, ...], arrivals: int,
+                     lost: set[Identifier]) -> tuple[MetricValue, ...]:
     completed, abandoned = counts["completed"], counts["abandoned"]
     return (
         _count("completed_students", completed, "students"),
@@ -388,6 +395,7 @@ def _outcome_metrics(counts: Counter, facts: tuple[_Wait, ...], arrivals: int) -
         _ratio("student_abandonment_rate", abandoned, arrivals, "student_ratio"),
         _ratio("wait_segment_abandonment_rate", sum(w.outcome == "abandoned" for w in facts),
                len(facts), "segment_ratio"),
+        _count("hold_expired_students", len(lost), "students"),
     )
 
 
@@ -408,6 +416,7 @@ def _boundary_metrics(snapshot: Snapshot) -> tuple[MetricValue, ...]:
         _count("remaining_waiting", counts[StudentState.WAITING], "students"),
         _count("remaining_learning", counts[StudentState.LEARNING], "students"),
         _count("remaining_away", counts[StudentState.AWAY], "students"),
+        _count("remaining_away_without_seat", snapshot.away_without_seat_count, "students"),
     )
 
 
@@ -418,6 +427,13 @@ def compute_metrics(run_data: RunData, *, timing: TimingInput | None = None) -> 
     T = data.main_minutes
     main_records, clearance_records = data.intervals[:T], data.intervals[T:]
     arrivals, counts = _validate_events_and_exits(data)
+    # 同一人可多次失座，按各自观察范围去重；同刻失座并返回也算一次失座经历。
+    lost = {"main": set(), "clearance": set()}
+    for event in data.events:
+        if event.kind == "hold_expired":
+            if event.student_id not in arrivals:
+                raise ValueError("失座事件缺少到达记录")
+            lost[event.phase].add(event.student_id)
     boundary = data.main_snapshot if main_complete else None
     final = data.final_snapshot
     snapshots = tuple(s for s in (boundary, final) if s is not None)
@@ -438,7 +454,7 @@ def compute_metrics(run_data: RunData, *, timing: TimingInput | None = None) -> 
         first = groups[0].duration
         main = PhaseMetrics(
             "main", T, main_interval_metrics
-            + _outcome_metrics(counts["main"], main_closed, len(arrivals))
+            + _outcome_metrics(counts["main"], main_closed, len(arrivals), lost["main"])
             + (MetricValue("average_waiting_time", first.value, first.numerator,
                            first.denominator, first.sample_count, first.unit, first.availability_reason),)
             + _boundary_metrics(boundary),
@@ -452,7 +468,7 @@ def compute_metrics(run_data: RunData, *, timing: TimingInput | None = None) -> 
         groups = _waiting_groups(clearance_closed + _censored(final, "final"), "clearance", T)
         clearance_phase = PhaseMetrics(
             "clearance", len(clearance_records), _interval_metrics(clearance_records, data.capacity)
-            + _outcome_metrics(counts["clearance"], clearance_closed, len(arrivals))
+            + _outcome_metrics(counts["clearance"], clearance_closed, len(arrivals), lost["clearance"])
             + (_boundary_metrics(final) if final is not None else ()),
             groups, None if cleared else "partial_clearance",
         )
@@ -462,7 +478,8 @@ def compute_metrics(run_data: RunData, *, timing: TimingInput | None = None) -> 
         len(final.students) if final is not None else None,
         len(final.queue) if final is not None else None, None if cleared else failure_reason,
     )
-    run = _outcome_metrics(counts["main"] + counts["clearance"], facts, len(arrivals)) if main_complete else ()
+    run = _outcome_metrics(counts["main"] + counts["clearance"], facts, len(arrivals),
+                           lost["main"] | lost["clearance"]) if main_complete else ()
     return MetricsResult(
         data.run_id, "V1.2", status, main, clearance, run, data.failure, _timing_metrics(timing),
         len(main_records), len(arrivals), sum(counts["main"].values()),

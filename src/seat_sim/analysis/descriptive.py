@@ -23,6 +23,7 @@ _OUTCOMES = {
     "completed_students": "students", "abandoned_students": "students",
     "exited_students": "students", "student_abandonment_rate": "student_ratio",
     "wait_segment_abandonment_rate": "segment_ratio",
+    "hold_expired_students": "students",
 }
 _PHASE = {
     **_OUTCOMES,
@@ -32,7 +33,7 @@ _PHASE = {
                      "reserved_seat_minutes"), "seat_minutes"),
     **dict.fromkeys(("mean_queue_length", "max_queue_length", "unfinished_students",
                      "remaining_queue", "remaining_waiting", "remaining_learning",
-                     "remaining_away"), "students"),
+                     "remaining_away", "remaining_away_without_seat"), "students"),
     "conflict_events": "events", "conflict_failures": "attempts",
 }
 _MINUTES = ("evacuation_minutes", "observed_minutes")

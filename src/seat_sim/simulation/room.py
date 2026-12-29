@@ -71,6 +71,12 @@ class Room:
         self._seats[seat_id] = seat
         return seat
 
+    def expire_hold(self, seat_id: int, student_id: Identifier) -> Seat:
+        seat = self.get_seat(seat_id).expire_hold(student_id)
+        del self._seat_by_student[student_id]
+        self._seats[seat_id] = seat
+        return seat
+
     def state_counts(self) -> dict[SeatState, int]:
         counts = dict.fromkeys(SeatState, 0)
         for seat in self._seats.values():

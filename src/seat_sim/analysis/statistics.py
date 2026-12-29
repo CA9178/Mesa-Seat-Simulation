@@ -42,10 +42,15 @@ class RunIdentity:
     demand_id: str
     config_id: str
     pair_key: PairKey = field(init=False, repr=False, compare=False)
+    strategy_version: str | None = field(default=None, kw_only=True)
+    behavior_version: str | None = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         _require_text(run_id=self.run_id, purpose=self.purpose,
                       strategy_id=self.strategy_id, config_id=self.config_id)
+        for name in ("strategy_version", "behavior_version"):
+            if getattr(self, name) is not None:
+                _require_text(**{name: getattr(self, name)})
         object.__setattr__(self, "pair_key", PairKey(
             self.experiment_id, self.comparison_id, self.scenario_id, self.seed, self.demand_id,
         ))

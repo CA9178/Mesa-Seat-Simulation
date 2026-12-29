@@ -91,8 +91,15 @@ class WaitingQueue:
             if student.state is not expected or student.has_seat or not student.is_active:
                 raise ValueError("学生状态或持座关系不允许入队")
             start = None if expected is StudentState.ARRIVED else current_time
-            if student.arrival_time != current_time or student.wait_start_time != start:
-                raise ValueError("P0 首次申请时间与到达或等待起点不符")
+            if student.wait_start_time != start:
+                raise ValueError("等待起点与入队时刻不符")
+            if student.wait_history:
+                last = student.wait_history[-1]
+                if (expected is not StudentState.WAITING or last.outcome is not WaitOutcome.SEATED
+                        or last.end_time >= current_time):
+                    raise ValueError("再次申请必须在上次入座之后")
+            elif student.arrival_time != current_time:
+                raise ValueError("首次申请时间与到达时刻不符")
             patience = patience_by_id.get(sid)
             if type(patience) is not int or patience <= 0:
                 raise ValueError("每名学生的等待期限必须为正整数分钟")

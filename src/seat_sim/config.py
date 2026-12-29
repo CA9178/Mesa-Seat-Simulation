@@ -1,15 +1,16 @@
-"""P0 运行配置、规范化及稳定身份。所有业务参数由调用方提供。"""
+"""运行配置、规范化及稳定身份。所有业务参数由调用方提供。"""
 
 import json
 import math
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from fractions import Fraction
 from hashlib import sha256
 from pathlib import Path
 
 from .analysis.descriptive import MetricKey
 from .simulation.model import Arrival
+from .strategies.policy import ALIGNED, LEGACY, ManagementPolicy, resolve_policy
 
 
 def fingerprint(payload: object) -> str:
@@ -149,12 +150,18 @@ class ScenarioConfig:
     source: str
     assumptions: str
     generator_version: str
+    holding_limit_minutes: int | None = None
+    strategy_version: str = "v1"
+    behavior_version: str | None = None
 
     def __post_init__(self):
         _text(scenario_id=self.scenario_id, source=self.source, assumptions=self.assumptions,
               generator_version=self.generator_version)
-        if self.strategy_id != "P0":
-            raise ValueError("strategy_id 当前仅支持 P0")
+        resolve_policy(self.strategy_id, self.holding_limit_minutes, self.strategy_version)
+        if self.behavior_version not in (None, LEGACY, ALIGNED):
+            raise ValueError("未知行为版本")
+        if self.strategy_id == "P1" and self.behavior_version == LEGACY:
+            raise ValueError("P1 需要按学习进度对齐的行为版本")
         for name in ("rows", "columns", "T", "L"):
             _int(getattr(self, name), name, 0 if name == "L" else 1)
         demand = _object(DemandSpec, self.demand)
@@ -168,8 +175,23 @@ class ScenarioConfig:
             object.__setattr__(self, "absence", _object(AbsenceSpec, self.absence))
 
     @property
+    def policy(self) -> ManagementPolicy:
+        return resolve_policy(self.strategy_id, self.holding_limit_minutes, self.strategy_version)
+
+    @property
+    def effective_behavior_version(self) -> str:
+        return self.behavior_version or (LEGACY if self.strategy_id == "P0" else ALIGNED)
+
+    @property
     def config_id(self) -> str:
-        return fingerprint(asdict(self))
+        payload = asdict(self)
+        if self.effective_behavior_version == LEGACY:
+            # 历史 P0 的三个新增字段均有唯一含义，沿用原规范化字节。
+            for name in ("holding_limit_minutes", "strategy_version", "behavior_version"):
+                del payload[name]
+        else:
+            payload["behavior_version"] = self.effective_behavior_version
+        return fingerprint(payload)
 
     def demand_id(self, seed: int) -> str:
         if type(seed) is not int:
@@ -177,6 +199,8 @@ class ScenarioConfig:
         # 显式输入不因换种子而变更身份。行为规则属于潜在需求，布局和策略不参与。
         payload = dict(demand=asdict(self.demand), version=self.generator_version,
                        absence=asdict(self.absence) if self.absence else None)
+        if self.effective_behavior_version != LEGACY:
+            payload["behavior_version"] = self.effective_behavior_version
         if self.demand.arrivals is None:
             payload.update(scenario_id=self.scenario_id, seed=seed, T=self.T)
         return fingerprint(payload)
@@ -197,8 +221,21 @@ class ExperimentConfig:
         scenarios = tuple(_object(ScenarioConfig, s) for s in _array(self.scenarios, "scenarios"))
         seeds = _array(self.seeds, "seeds")
         metrics = tuple(_object(MetricKey, m) for m in _array(self.metrics, "metrics"))
-        if not scenarios or len({s.scenario_id for s in scenarios}) != len(scenarios):
-            raise ValueError("scenarios 不能为空或重复场景编号")
+        if not scenarios or len({(s.scenario_id, s.strategy_id) for s in scenarios}) != len(scenarios):
+            raise ValueError("scenarios 不能为空或重复场景与策略组合")
+        # 同场景比较必须使用相同的潜在行为版本，不能把旧 P0 的顺序流混入实验。
+        paired = {s.scenario_id for s in scenarios if s.strategy_id == "P1"}
+        scenarios = tuple(
+            replace(s, behavior_version=ALIGNED)
+            if s.scenario_id in paired and s.behavior_version is None else s
+            for s in scenarios
+        )
+        common = {}
+        for scene in scenarios:
+            if scene.scenario_id in paired:
+                baseline = replace(scene, strategy_id="P0", holding_limit_minutes=None)
+                if common.setdefault(scene.scenario_id, baseline) != baseline:
+                    raise ValueError("同场景策略只能改变策略编号和暂离保留期限，共同条件或行为版本不同")
         if not seeds or any(type(s) is not int for s in seeds) or len(set(seeds)) != len(seeds):
             raise ValueError("seeds 必须是非空且不重复的整数序列")
         if not metrics or len(set(metrics)) != len(metrics):

@@ -9,6 +9,7 @@ from typing import Literal
 
 from mesa import Model
 
+from ..strategies.policy import ManagementPolicy
 from ..strategies.selection import SelectionResult, select_seats
 from .queue import QueueEntry, WaitingQueue
 from .room import Room
@@ -46,6 +47,10 @@ class Snapshot:
     seats: tuple[Seat, ...]
     students: tuple[StudentSnapshot, ...]
     queue: tuple[QueueEntry, ...]
+
+    @property
+    def away_without_seat_count(self) -> int:
+        return sum(s.state is StudentState.AWAY and s.seat_id is None for s in self.students)
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,7 +115,7 @@ def _id_order(student_id: Identifier) -> tuple[bool, Identifier]:
 
 
 class StudyRoomModel(Model):
-    """通过 initialize 和 advance_one_minute 运行单场 P0 仿真。"""
+    """通过 initialize 和 advance_one_minute 运行单场自习室仿真。"""
 
     def __init__(
         self,
@@ -123,6 +128,7 @@ class StudyRoomModel(Model):
         L: int,
         arrivals: Demand,
         departure_policy: DeparturePolicy | None = None,
+        policy: ManagementPolicy = ManagementPolicy("P0"),
     ) -> None:
         if not isinstance(scenario_id, str) or not scenario_id.strip():
             raise ValueError("场景编号必须是非空字符串")
@@ -134,6 +140,9 @@ class StudyRoomModel(Model):
             _integer(value, label, minimum)
         if departure_policy is not None and not callable(departure_policy):
             raise ValueError("暂离决策必须可调用")
+        if not isinstance(policy, ManagementPolicy):
+            raise ValueError("需要有效的管理策略")
+        self.policy = policy
         self.random_seeds = MappingProxyType({
             name: Random(json.dumps([scenario_id, seed, name])).getrandbits(128)
             for name in ("demand", "behavior", "queue", "selection")
@@ -145,6 +154,8 @@ class StudyRoomModel(Model):
         self.queue = WaitingQueue(scenario_id, self.random_seeds["queue"])
         self.T, self.L = T, L
         self._arrivals = self._validate_arrivals(arrivals)
+        self._patience = {a.student_id: a.patience_minutes
+                          for batch in self._arrivals.values() for a in batch}
         self._departure_policy = departure_policy
         self.room = Room(rows, columns)
         super().__init__(rng=seed % (1 << 128))
@@ -232,6 +243,7 @@ class StudyRoomModel(Model):
         self._minute_events: list[Event] = []
         self._minute_exits: list[ExitRecord] = []
         self._selection: SelectionResult | None = None
+        self._returning_applicants: list[StudentAgent] = []
         try:
             if self.time != t or self.steps != t:
                 raise RuntimeError("Mesa 时钟与业务分钟不一致")
@@ -312,6 +324,19 @@ class StudyRoomModel(Model):
                 self._event("completed", student, seat)
 
     def _start_absences(self) -> None:
+        self._begin_new_absences()
+        # 阶段 2 在阶段 3 返回前撤销到期座权，清场只停止新暂离。
+        if self.policy.holding_limit_minutes is None:
+            return
+        for student in self._ordered_students():
+            if (student.state is StudentState.AWAY and student.has_seat
+                    and self.policy.should_release_hold(student.away_start_time, self.minute)):
+                seat = self._require_seat(student, SeatState.HELD)
+                self.room.expire_hold(seat, student.student_id)
+                student.lose_hold(self.minute)
+                self._event("hold_expired", student, seat)
+
+    def _begin_new_absences(self) -> None:
         if self.minute >= self.T or self._departure_policy is None:
             return
         pending = []
@@ -335,7 +360,13 @@ class StudyRoomModel(Model):
                 if student.return_time is None or student.return_time < self.minute:
                     raise RuntimeError("暂离学生缺少有效返回时刻")
                 if student.return_time == self.minute:
-                    returning.append((student, self._require_seat(student, SeatState.HELD)))
+                    self.policy.check_away(student.away_start_time, self.minute, student.has_seat)
+                    if student.has_seat:
+                        returning.append((student, self._require_seat(student, SeatState.HELD)))
+                    else:
+                        student.return_to_waiting(self.minute)
+                        self._returning_applicants.append(student)
+                        self._event("returned_without_seat", student)
         for student, seat in returning:
             self.room.resume(seat, student.student_id)
             student.return_from_away(self.minute)
@@ -357,16 +388,19 @@ class StudyRoomModel(Model):
             self.queue.confirm_abandoned(student, t)
             self._archive_and_remove(student, None)
             self._event("abandoned", student)
-        if t >= self.T:
-            return
-        batch = sorted(self._arrivals.get(t, ()), key=lambda a: _id_order(a.student_id))
+        # 清场禁止新到达，但仍接收已在场且失座的返回者。
+        batch = sorted(self._arrivals.get(t, ()), key=lambda a: _id_order(a.student_id)) if t < self.T else []
         agents = [StudentAgent(self, a.student_id, t, a.study_duration) for a in batch]
-        patience = {a.student_id: a.patience_minutes for a in batch}
-        self.queue.validate_arrivals(agents, t, patience)
+        self.queue.validate_arrivals(agents, t, {a.student_id: a.patience_minutes for a in batch})
         for student in agents:
             student.start_waiting(t)
             self.students[student.student_id] = student
-        self.queue.enqueue_batch(agents, t, patience)
+        # 一次合并入队，重用原始耐心长度，截止时间由本次起点重新计算。
+        applicants = self._returning_applicants + agents
+        patience = {s.student_id: self._patience[s.student_id] for s in applicants}
+        self.queue.enqueue_batch(applicants, t, patience)
+        for student in self._returning_applicants:
+            self._event("requeued", student)
         for student in agents:
             self._event("arrived", student)
 
@@ -418,7 +452,9 @@ class StudyRoomModel(Model):
             if student.state is StudentState.LEARNING:
                 self._require_seat(student, SeatState.OCCUPIED)
             elif student.state is StudentState.AWAY:
-                self._require_seat(student, SeatState.HELD)
+                self.policy.check_away(student.away_start_time, self.minute, student.has_seat)
+                if student.has_seat:
+                    self._require_seat(student, SeatState.HELD)
             elif student.state is not StudentState.WAITING:
                 raise RuntimeError("稳定状态中存在未处理的学生")
         if self.queue.expired_entries(self.minute):
