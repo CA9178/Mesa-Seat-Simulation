@@ -76,6 +76,19 @@ class MinuteRecord:
 
 
 @dataclass(frozen=True, slots=True)
+class MinuteCommit:
+    """一个边界的完整发布单元，终止边界可以没有区间。"""
+
+    minute: int
+    events: tuple[Event, ...]
+    exits: tuple[ExitRecord, ...]
+    interval: MinuteRecord | None
+    final_snapshot: Snapshot | None = None
+    stop_reason: str | None = None
+    clearance_minutes: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class Failure:
     minute: int
     stage: int
@@ -142,13 +155,38 @@ class StudyRoomModel(Model):
         self.minute = 0
         self.initialized = False
         self.main_snapshot: Snapshot | None = None
-        self.final_snapshot: Snapshot | None = None
-        self.stop_reason: str | None = None
         self.failure: Failure | None = None
-        self.clearance_minutes: int | None = None
-        self.intervals: list[MinuteRecord] = []
-        self.events: list[Event] = []
-        self.exits: list[ExitRecord] = []
+        self._minute_commits: list[MinuteCommit] = []
+
+    def published_minutes(self, start: int = 0) -> tuple[MinuteCommit, ...]:
+        """返回从指定索引开始的已提交记录。"""
+        return tuple(self._minute_commits[start:])
+
+    @property
+    def intervals(self) -> list[MinuteRecord]:
+        return [commit.interval for commit in self._minute_commits if commit.interval is not None]
+
+    @property
+    def events(self) -> list[Event]:
+        return [event for commit in self._minute_commits for event in commit.events]
+
+    @property
+    def exits(self) -> list[ExitRecord]:
+        return [record for commit in self._minute_commits for record in commit.exits]
+
+    @property
+    def final_snapshot(self) -> Snapshot | None:
+        return self._minute_commits[-1].final_snapshot if self._minute_commits else None
+
+    @property
+    def stop_reason(self) -> str | None:
+        if self.failure is not None:
+            return "failed"
+        return self._minute_commits[-1].stop_reason if self._minute_commits else None
+
+    @property
+    def clearance_minutes(self) -> int | None:
+        return self._minute_commits[-1].clearance_minutes if self._minute_commits else None
 
     def _validate_arrivals(self, arrivals: Demand) -> dict[int, list[Arrival]]:
         source = arrivals(self._demand_rng) if callable(arrivals) else arrivals
@@ -211,7 +249,6 @@ class StudyRoomModel(Model):
             self._record_minute()
         except Exception as exc:
             self.failure = Failure(t, self._stage, type(exc).__name__, str(exc))
-            self.stop_reason = "failed"
             self.running = False
             raise
 
@@ -390,17 +427,19 @@ class StudyRoomModel(Model):
     def _record_minute(self) -> None:
         t = self.minute
         snapshot = self._snapshot()
-        self.events.extend(self._minute_events)
-        self.exits.extend(self._minute_exits)
-        if t >= self.T and (not self.students or t == self.T + self.L):
-            self.running = False
-            self.final_snapshot = snapshot
-            if not self.students:
-                self.stop_reason = "cleared"
-                self.clearance_minutes = t - self.T
-            else:
-                self.stop_reason = "clearance_limit"
+        events = tuple(self._minute_events)
+        exits = tuple(self._minute_exits)
+        terminating = t >= self.T and (not self.students or t == self.T + self.L)
+        if terminating:
+            reason = "clearance_limit" if self.students else "cleared"
+            duration = None if self.students else t - self.T
+            commit = MinuteCommit(t, events, exits, None, snapshot, reason, duration)
         else:
             phase = "main" if t < self.T else "clearance"
             # 样本描述即将经历的区间，下一边界才结算其学习量。
-            self.intervals.append(MinuteRecord(phase, t, t + 1, snapshot, self._selection))
+            interval = MinuteRecord(phase, t, t + 1, snapshot, self._selection)
+            commit = MinuteCommit(t, events, exits, interval)
+        # 所有构造先完成，一次追加是分钟记录的唯一可见发布点。
+        self._minute_commits.append(commit)
+        if terminating:
+            self.running = False
