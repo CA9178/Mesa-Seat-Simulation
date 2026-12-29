@@ -6,13 +6,18 @@ from dataclasses import FrozenInstanceError, replace
 import pytest
 
 from seat_sim.analysis.descriptive import (
-    MetricContractError, MetricKey, SamplePoint, _extract_metric,
+    DemandReuseError, ExclusionReason, MetricContractError, MetricKey, SamplePoint,
+    SummaryCounts, _extract_metric, prepare_samples,
 )
 from seat_sim.analysis.metrics import (
     ClearanceMetrics, MetricsResult, MetricValue, PhaseMetrics, RunStatus,
     TimingMetrics, WaitGroup,
 )
-from seat_sim.analysis.statistics import RunIdentity
+from seat_sim.analysis.statistics import (
+    ExecutionDiagnostic, ExpectedSlot, ExperimentPlan, ExperimentRecord, PairKey,
+    PlanValidationError, RunIdentity,
+)
+from seat_sim.simulation.model import Failure
 
 
 def key(name="utilization_rate", scope="main", unit="ratio", **kwargs):
@@ -182,3 +187,117 @@ def test_repeat_extraction_preserves_nested_input(result):
     for target in targets:
         assert _extract_metric(result, target) == _extract_metric(result, target)
     assert result == before
+
+
+def planned(i, *, comparison="c", demand=None, seed=None):
+    pair = PairKey("e", comparison, "room", i if seed is None else seed, demand or f"d{i}")
+    return ExpectedSlot(f"s{i}", pair, "main", "P0", "cfg", f"r{i}")
+
+
+def attempt(slot, result, run_id=None):
+    pair = slot.pair_key
+    identity = RunIdentity(run_id or slot.selected_run_id, pair.experiment_id,
+                           pair.comparison_id, slot.purpose, pair.scenario_id,
+                           slot.strategy_id, pair.seed, pair.demand_id, slot.config_id)
+    if result is None:
+        return ExperimentRecord(slot.slot_id, identity, None,
+                                ExecutionDiagnostic("setup", "ValueError", "bad input"))
+    return ExperimentRecord(slot.slot_id, identity, replace(result, run_id=identity.run_id))
+
+
+def test_group_counts_and_reasons(result):
+    slots = [planned(i) for i in range(9)]
+    slots.append(replace(planned(9), selected_run_id=None))
+    failed = replace(result, status=RunStatus.FAILED, failure=Failure(2, 8, "ValueError", "bad"))
+    partial = replace(result, status=RunStatus.INCOMPLETE,
+                      clearance=replace(result.clearance, completed=False, incomplete_reason="limit"))
+    records = [attempt(slots[0], failed), attempt(slots[1], partial),
+               attempt(slots[2], None), attempt(slots[3], replace(result, main=None))]
+    for slot, value in zip(slots[4:9], (None, float("nan"), float("inf"), -float("inf"), 0)):
+        item = replace(result.main.metrics[0], value=value,
+                       availability_reason="no_samples" if value is None else None)
+        records.append(attempt(slot, replace(result, main=replace(result.main, metrics=(item,)))))
+    (group,) = prepare_samples(records, key(), plan=ExperimentPlan(slots))
+    assert group.counts == SummaryCounts(10, 9, 9, 1, 0, 6, 1, 1, 1, 1, 2, 3)
+    assert [(s.identity.run_id, s.value) for s in group.samples] == [("r8", 0)]
+    assert [e.reason.value for e in group.exclusions] == [
+        "failed", "incomplete", "execution_failed", "metric_missing", "metric_unavailable",
+        "non_finite", "non_finite", "non_finite", "not_run",
+    ]
+    assert "stage=8" in group.exclusions[0].detail
+    assert group.exclusions[1].detail == "limit"
+    assert group.exclusions[2].diagnostic.message == "bad input"
+    assert group.exclusions[4].detail == "no_samples"
+    assert group.exclusions[-1].run_id is None
+    assert (group,) == prepare_samples(reversed(records), key(), plan=ExperimentPlan(reversed(slots)))
+
+
+def test_selected_attempt_only_and_history_preserved(result):
+    slot = planned(1)
+    records = [attempt(slot, result), attempt(slot, None, "old")]
+    (group,) = prepare_samples(records, key(), plan=ExperimentPlan((slot,)))
+    assert group.counts == SummaryCounts(1, 2, 1, 0, 1, 1, 0, 0, 0, 1, 0, 0)
+    assert group.samples[0].identity.run_id == "r1"
+    assert group.exclusions[0].reason is ExclusionReason.NOT_SELECTED
+    assert group.exclusions[0].diagnostic.stage == "setup"
+    retry = replace(slot, selected_run_id="old")
+    (group,) = prepare_samples(records, key(), plan=ExperimentPlan((retry,)))
+    assert not group.samples and group.counts.execution_failed_count == 1
+    assert group.exclusions[1].status is RunStatus.SUCCESS
+    with pytest.raises(PlanValidationError):
+        prepare_samples(records, key(), plan=ExperimentPlan((replace(slot, selected_run_id=None),)))
+
+
+def test_all_group_dimensions_and_empty_plan_groups(result):
+    a = planned(1)
+    slots = [a, replace(planned(2), purpose="sensitivity"), replace(planned(3), config_id="other"),
+             replace(planned(4), pair_key=replace(a.pair_key, experiment_id="other")),
+             replace(planned(5), pair_key=replace(a.pair_key, scenario_id="other")),
+             replace(planned(6), pair_key=a.pair_key, strategy_id="P1")]
+    records = [attempt(slot, result) for slot in slots]
+    groups = prepare_samples(iter(records), key(), plan=ExperimentPlan(slots))
+    assert len(groups) == 6 and all(g.counts.valid_count == 1 for g in groups)
+    assert groups == prepare_samples(reversed(records), key(), plan=ExperimentPlan(reversed(slots)))
+    empty = prepare_samples([], key(), plan=ExperimentPlan(
+        replace(s, selected_run_id=None) for s in (a, slots[-1])
+    ))
+    assert [g.group.strategy_id for g in empty] == ["P0", "P1"]
+    assert all(g.counts == SummaryCounts(1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0) for g in empty)
+
+
+@pytest.mark.parametrize("seed", [1, 2])
+def test_reused_demand_across_comparisons_rejected(result, seed):
+    slots = (planned(1), planned(2, comparison="other", demand="d1", seed=seed))
+    with pytest.raises(DemandReuseError, match="d1.*s1/r1.*s2/r2"):
+        prepare_samples([attempt(s, result) for s in slots], key(), plan=ExperimentPlan(slots))
+
+
+def test_same_seed_distinct_demands_and_frozen_order(result):
+    slots = (planned(1), planned(2, comparison="other", seed=1))
+    plan = ExperimentPlan(slots)
+    records = [attempt(s, result) for s in slots]
+    (group,) = prepare_samples(reversed(records), key(), plan=plan)
+    assert [s.identity.run_id for s in group.samples] == ["r1", "r2"]
+    assert group.counts.valid_count == 2
+    with pytest.raises(PlanValidationError):
+        prepare_samples(records + [records[0]], key(), plan=plan)
+    with pytest.raises(FrozenInstanceError):
+        group.counts.valid_count = 0
+    external = list(group.samples)
+    copy = replace(group, samples=external, exclusions=[])
+    external.clear()
+    assert copy == group
+    with pytest.raises(TypeError):
+        group.samples[0] = group.samples[1]
+
+
+def test_missing_metric_exclusion_is_local(result):
+    slot = planned(1)
+    plan = ExperimentPlan((slot,))
+    records = [attempt(slot, result)]
+    (missing,) = prepare_samples(records, key("congestion_rate"), plan=plan)
+    (valid,) = prepare_samples(records, key(), plan=plan)
+    assert missing.counts.missing_count == 1 and not missing.samples
+    assert valid.samples[0].value == 0.5
+    with pytest.raises(ValueError, match="不守恒"):
+        replace(valid.counts, success_count=0)

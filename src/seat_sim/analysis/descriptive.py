@@ -1,10 +1,16 @@
 """单次运行的冻结样本契约及 V1.2 指标读取。"""
 
+from collections import Counter, defaultdict
+from collections.abc import Iterable
 from dataclasses import KW_ONLY, dataclass
+from enum import StrEnum
 from math import isfinite
 
-from .metrics import MetricsResult, MetricValue, Number, WaitGroup
-from .statistics import RunIdentity
+from .metrics import MetricsResult, MetricValue, Number, RunStatus, WaitGroup
+from .statistics import (
+    ExecutionDiagnostic, ExpectedSlot, ExperimentPlan, ExperimentRecord,
+    RunIdentity, SlotResolution, resolve_experiment,
+)
 
 
 class MetricContractError(ValueError):
@@ -152,3 +158,180 @@ def _extract_metric(result: MetricsResult, key: MetricKey) -> MetricValue | None
     if metric is not None and (metric.name != key.name or metric.unit != key.unit):
         raise MetricContractError("实际指标名称或单位冲突")
     return metric
+
+
+@dataclass(frozen=True, slots=True, order=True)
+class SummaryGroupKey:
+    experiment_id: str
+    purpose: str
+    scenario_id: str
+    strategy_id: str
+    config_id: str
+
+
+class ExclusionReason(StrEnum):
+    NOT_RUN = "not_run"
+    NOT_SELECTED = "not_selected"
+    EXECUTION_FAILED = "execution_failed"
+    FAILED = "failed"
+    INCOMPLETE = "incomplete"
+    METRIC_MISSING = "metric_missing"
+    METRIC_UNAVAILABLE = "metric_unavailable"
+    NON_FINITE = "non_finite"
+    INVALID_NUMERIC_TYPE = "invalid_numeric_type"
+
+
+@dataclass(frozen=True, slots=True)
+class Exclusion:
+    slot: ExpectedSlot
+    identity: RunIdentity | None
+    reason: ExclusionReason
+    status: RunStatus | None
+    diagnostic: ExecutionDiagnostic | None
+    detail: str | None
+
+    @property
+    def run_id(self) -> str | None:
+        return self.identity.run_id if self.identity else None
+
+
+@dataclass(frozen=True, slots=True)
+class SummaryCounts:
+    planned_count: int
+    attempt_count: int
+    selected_count: int
+    unrun_count: int
+    unselected_attempt_count: int
+    success_count: int
+    failed_count: int
+    incomplete_count: int
+    execution_failed_count: int
+    valid_count: int
+    missing_count: int
+    invalid_count: int
+
+    def __post_init__(self) -> None:
+        if (self.planned_count != self.selected_count + self.unrun_count
+                or self.attempt_count != self.selected_count + self.unselected_attempt_count
+                or self.selected_count != self.success_count + self.failed_count
+                + self.incomplete_count + self.execution_failed_count
+                or self.success_count != self.valid_count + self.missing_count + self.invalid_count):
+            raise ValueError("分组计数不守恒")
+
+
+@dataclass(frozen=True, slots=True)
+class SampleGroup:
+    group: SummaryGroupKey
+    metric: MetricKey
+    counts: SummaryCounts
+    samples: tuple[SamplePoint, ...]
+    exclusions: tuple[Exclusion, ...]
+
+    def __post_init__(self) -> None:
+        for name, kind in (("samples", SamplePoint), ("exclusions", Exclusion)):
+            items = tuple(getattr(self, name))
+            if not all(isinstance(item, kind) for item in items):
+                raise TypeError(f"{name} 成员类型错误")
+            object.__setattr__(self, name, items)
+
+
+class DemandReuseError(ValueError):
+    """同一摘要跨比较组复用了需求，无法确认运行独立性。"""
+
+
+def _classify(row: SlotResolution, record: ExperimentRecord,
+              metric: MetricKey) -> SamplePoint | Exclusion:
+    result = record.metrics
+    status = result.status if result is not None else None
+
+    def exclude(reason: ExclusionReason, detail: str | None = None) -> Exclusion:
+        if result is not None and result.failure:
+            failure = result.failure
+            detail = (f"minute={failure.minute}, stage={failure.stage}, "
+                      f"{failure.exception_type}: {failure.message}")
+        elif status is RunStatus.INCOMPLETE:
+            detail = result.clearance.incomplete_reason
+        return Exclusion(row.slot, record.identity, reason, status, record.diagnostic, detail)
+
+    # 历史尝试保留原状态及诊断，不能替换正式选择或增加正式失败数。
+    if record is not row.selected:
+        return exclude(ExclusionReason.NOT_SELECTED)
+    if result is None:
+        return exclude(ExclusionReason.EXECUTION_FAILED)
+    if status is RunStatus.FAILED:
+        return exclude(ExclusionReason.FAILED)
+    if status is RunStatus.INCOMPLETE:
+        return exclude(ExclusionReason.INCOMPLETE)
+    if status is not RunStatus.SUCCESS:
+        raise MetricContractError("未知运行状态")
+
+    item = _extract_metric(result, metric)
+    if item is None:
+        return exclude(ExclusionReason.METRIC_MISSING)
+    if item.value is None:
+        return exclude(ExclusionReason.METRIC_UNAVAILABLE, item.availability_reason)
+    if type(item.value) not in (int, float):
+        return exclude(ExclusionReason.INVALID_NUMERIC_TYPE, type(item.value).__name__)
+    if not isfinite(item.value):
+        return exclude(ExclusionReason.NON_FINITE, str(item.value))
+    return SamplePoint(row.slot.slot_id, record.identity, metric, item.value,
+                       item.numerator, item.denominator, item.sample_count)
+
+
+def _prepare_group(group: SummaryGroupKey, metric: MetricKey,
+                   rows: list[SlotResolution]) -> SampleGroup:
+    samples = []
+    exclusions = []
+    demands: dict[str, SamplePoint] = {}
+    selected = success = attempts = 0
+    for row in sorted(rows, key=lambda r: r.slot.slot_id):
+        if row.selected is None:
+            exclusions.append(Exclusion(row.slot, None, ExclusionReason.NOT_RUN, None, None, None))
+            continue
+        selected += 1
+        attempts += len(row.attempts)
+        if row.selected.metrics is not None and row.selected.metrics.status is RunStatus.SUCCESS:
+            success += 1
+        # 第一阶段已按 run_id 排序并校验唯一性。
+        for record in row.attempts:
+            item = _classify(row, record, metric)
+            if isinstance(item, Exclusion):
+                exclusions.append(item)
+                continue
+            # 仅同一摘要内的有效样本参与独立性检查，不能只凭 seed 判重。
+            identity = item.identity
+            prior = demands.setdefault(identity.demand_id, item)
+            if prior.identity.comparison_id != identity.comparison_id:
+                raise DemandReuseError(
+                    f"跨比较组复用需求 {identity.demand_id}: "
+                    f"{prior.identity.comparison_id}/{prior.slot_id}/{prior.identity.run_id} 与 "
+                    f"{identity.comparison_id}/{item.slot_id}/{identity.run_id}"
+                )
+            samples.append(item)
+
+    reasons = Counter(entry.reason for entry in exclusions)
+    counts = SummaryCounts(
+        planned_count=len(rows), attempt_count=attempts, selected_count=selected,
+        unrun_count=reasons[ExclusionReason.NOT_RUN],
+        unselected_attempt_count=reasons[ExclusionReason.NOT_SELECTED],
+        success_count=success, failed_count=reasons[ExclusionReason.FAILED],
+        incomplete_count=reasons[ExclusionReason.INCOMPLETE],
+        execution_failed_count=reasons[ExclusionReason.EXECUTION_FAILED],
+        valid_count=len(samples),
+        missing_count=reasons[ExclusionReason.METRIC_MISSING] + reasons[ExclusionReason.METRIC_UNAVAILABLE],
+        invalid_count=reasons[ExclusionReason.NON_FINITE] + reasons[ExclusionReason.INVALID_NUMERIC_TYPE],
+    )
+    return SampleGroup(group, metric, counts, tuple(samples), tuple(exclusions))
+
+
+def prepare_samples(records: Iterable[ExperimentRecord], metric: MetricKey, *,
+                    plan: ExperimentPlan) -> tuple[SampleGroup, ...]:
+    """按计划保留所有组，返回单项指标的正式样本、排除记录与计数。"""
+    resolution = resolve_experiment(plan, records)
+    groups: dict[SummaryGroupKey, list[SlotResolution]] = defaultdict(list)
+    for row in resolution.slots:
+        slot = row.slot
+        key = SummaryGroupKey(slot.pair_key.experiment_id, slot.purpose,
+                              slot.pair_key.scenario_id, slot.strategy_id, slot.config_id)
+        groups[key].append(row)
+    return tuple(_prepare_group(key, metric, groups[key]) for key in sorted(groups))

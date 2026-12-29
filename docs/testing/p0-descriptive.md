@@ -1,4 +1,39 @@
-# Statistics 第二阶段 A 开发报告
+# Statistics 第二阶段 A、B 开发报告
+
+## 阶段 B 分组与样本筛选
+
+在 descriptive.py 和 test_descriptive.py 中追加实现和测试。入口 `prepare_samples(records, metric, *, plan)` 调用一次第一阶段解析器，按实验、用途、场景、策略和配置返回排序的 SampleGroup 元组。每组包含指标键、SummaryCounts、样本和排除元组。未运行槽位保留 ExpectedSlot，未采用尝试保留身份、状态及可用诊断。合法零值纳入，来源缺失和值为空分别留因，均计入缺失数。非有限值和非法数值类型计入无效数。
+
+同一组内仅对有效样本按 demand_id 检查跨 comparison_id 复用。即使 seed 不同，复用同一需求也抛出 DemandReuseError，消息包含双方比较组、槽位和运行编号。不同策略共享需求以及同种子不同需求均允许。重复 run_id 和重跑选择冲突由原 PlanValidationError 报告。
+
+混合夹具中 10 个槽位 = 9 个选定 + 1 个未运行。9 个选定 = 6 个成功 + 1 个失败 + 1 个未完成 + 1 个无指标执行失败。6 个成功 = 1 个有效零值 + 2 个缺失 + 3 个非有限值。重跑夹具中 2 次尝试 = 1 个选定 + 1 个未采用。SummaryCounts 构造时校验这四条关系。
+
+### B 实测
+
+项目根目录运行 `.\.venv\Scripts\python.exe -B -m pytest -p no:cacheprovider -v`，依次指定 tests/test_descriptive.py 和 tests。新增 7 项，涵盖五字段分组、混合状态、重跑、空组、跨组需求复用、乱序、冻结结果和指标级排除。
+
+- [专项日志](p0-descriptive-b-unit.log) 26 passed in 0.88s，含 A 的 19 项。
+- [完整回归日志](p0-descriptive-b.log) 274 passed in 1.22s，含原有 267 项。日志按现有 Git 规则保留在本地。
+
+### B 完整性核查
+
+下方阶段 A 表中的 10 个原有模块及 test_statistics.py 全文件 SHA-256 在本次开发前后逐项一致。两个扩展文件的全文件哈希如下。
+
+| 时点 | 文件 | SHA-256 |
+|---|---|---|
+| 开发前 | descriptive.py | D31B232DD4E7369B0794BC993163A5B44EE11431C31E17D2A5592E20FC2D49A8 |
+| 开发前 | tests/test_descriptive.py | ED05D8886BAC3679A63CCE8367B21465B1C540C7266A8401C45E7CDA6B062150 |
+| 开发后 | descriptive.py | 574DF2997745311E92A47CF981C98571818AAE786BC4512E84AAEAE4729D0FDA |
+| 开发后 | tests/test_descriptive.py | 2CBCE7BDFFBBCAA7D4DCB63ED0C3D58C5C93D9CDF63DC9C67828375FEE959CAA |
+
+另与 HEAD 对比阶段 A 定义区，排除导入、末尾空白及新增 B 段，统一 LF。两边 SHA-256 相同。
+
+- 从 MetricContractError 到 _extract_metric 结束为 `37cfeea860ebc0abeab77e9f5c91d7a81dbc74807cb1fa9835fa513910756b67`。
+- 从 key 辅助函数到 A11 测试结束为 `4fb21d98ec8e103ffecf69d052ad09b8b64a9d8a8477943c976557c3e752b477`。
+
+本次未计算描述统计量和置信区间，未执行正式实验。设计文档的工作区变更早于本轮。
+
+## 阶段 A 原始记录
 
 依据 [设计 §8](../design/statistics-design.md)。本轮新增 [descriptive.py](../../src/seat_sim/analysis/descriptive.py) 和 [test_descriptive.py](../../tests/test_descriptive.py)，不修改第一阶段文件。设计文档在本轮开始前已有未提交修改，本轮未编辑。
 
