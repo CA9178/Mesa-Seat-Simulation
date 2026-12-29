@@ -77,10 +77,31 @@ class Room:
         self._seats[seat_id] = seat
         return seat
 
-    def state_counts(self) -> dict[SeatState, int]:
+    def reserve(self, seat_id: int, student_id: Identifier) -> Seat:
+        seat = self.get_seat(seat_id).reserve(student_id)
+        if student_id in self._seat_by_student:
+            raise ValueError("学生已有座权")
+        self._seats[seat_id] = seat
+        self._seat_by_student[student_id] = seat_id
+        return seat
+
+    def check_in(self, seat_id: int, student_id: Identifier) -> Seat:
+        seat = self.get_seat(seat_id).check_in(student_id)
+        self._seats[seat_id] = seat
+        return seat
+
+    def cancel_reservation(self, seat_id: int, student_id: Identifier) -> Seat:
+        seat = self.get_seat(seat_id).cancel_reservation(student_id)
+        del self._seat_by_student[student_id]
+        self._seats[seat_id] = seat
+        return seat
+
+    def state_counts(self, *, include_reserved: bool = False) -> dict[SeatState, int]:
         counts = dict.fromkeys(SeatState, 0)
         for seat in self._seats.values():
             counts[seat.state] += 1
+        if not include_reserved and not counts[SeatState.RESERVED]:
+            del counts[SeatState.RESERVED]
         return counts
 
     def check_consistency(self) -> None:

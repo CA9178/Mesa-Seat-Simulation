@@ -7,7 +7,7 @@ from dataclasses import KW_ONLY, dataclass, field
 from enum import StrEnum
 from math import isfinite, sqrt
 
-from .metrics import MetricsResult, MetricValue, Number, RunStatus, WaitGroup
+from .metrics import RESERVATION_EVENTS, MetricsResult, MetricValue, Number, RunStatus, WaitGroup
 from .statistics import (
     ExecutionDiagnostic, ExpectedSlot, ExperimentPlan, ExperimentRecord,
     RunIdentity, SlotResolution, resolve_experiment,
@@ -20,6 +20,7 @@ class MetricContractError(ValueError):
 
 # 在读取前校验窗口和单位，即使该次运行没有产生相应的阶段记录。
 _OUTCOMES = {
+    **dict.fromkeys(RESERVATION_EVENTS, "events"),
     "completed_students": "students", "abandoned_students": "students",
     "exited_students": "students", "student_abandonment_rate": "student_ratio",
     "wait_segment_abandonment_rate": "segment_ratio",
@@ -267,7 +268,13 @@ def _classify(row: SlotResolution, record: ExperimentRecord,
     if status is not RunStatus.SUCCESS:
         raise MetricContractError("未知运行状态")
 
-    item = _extract_metric(result, metric)
+    try:
+        item = _extract_metric(result, metric)
+    except MetricContractError as exc:
+        exc.add_note(
+            f"slot_id={row.slot.slot_id}, run_id={record.identity.run_id}, metric={metric!r}"
+        )
+        raise
     if item is None:
         return exclude(ExclusionReason.METRIC_MISSING)
     if item.value is None:

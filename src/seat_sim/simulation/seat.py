@@ -8,6 +8,7 @@ class SeatState(StrEnum):
     FREE = "FREE"
     OCCUPIED = "OCCUPIED"
     HELD = "HELD"
+    RESERVED = "RESERVED"
 
 
 type Identifier = int | str
@@ -51,6 +52,19 @@ class Seat:
         _check_id(student_id)
         if self.state is not expected or student_id != self.student_id:
             raise ValueError("座位状态或学生归属不符合操作要求")
+
+    def reserve(self, student_id: Identifier) -> Seat:
+        if not self.is_available:
+            raise ValueError("只能预约空闲座位")
+        return replace(self, state=SeatState.RESERVED, student_id=student_id)
+
+    def check_in(self, student_id: Identifier) -> Seat:
+        self._require_owner(student_id, SeatState.RESERVED)
+        return replace(self, state=SeatState.OCCUPIED)
+
+    def cancel_reservation(self, student_id: Identifier) -> Seat:
+        self._require_owner(student_id, SeatState.RESERVED)
+        return replace(self, state=SeatState.FREE, student_id=None)
 
     def hold(self, student_id: Identifier) -> Seat:
         self._require_owner(student_id, SeatState.OCCUPIED)

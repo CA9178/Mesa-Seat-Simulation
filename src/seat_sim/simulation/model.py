@@ -12,6 +12,8 @@ from mesa import Model
 from ..strategies.policy import ManagementPolicy
 from ..strategies.selection import SelectionResult, select_seats
 from .queue import QueueEntry, WaitingQueue
+from ..strategies.reservation import decide_reservations
+from .reservation import ReservationBook, ReservationRecord, ReservationState
 from .room import Room
 from .seat import Identifier, Seat, SeatState, _check_id
 from .student import ExitReason, StudentAgent, StudentState, WaitRecord
@@ -54,12 +56,25 @@ class Snapshot:
 
 
 @dataclass(frozen=True, slots=True)
+class ReservationSnapshot(Snapshot):
+    locks: tuple[ReservationRecord, ...]
+    max_locks: int
+
+
+@dataclass(frozen=True, slots=True)
 class Event:
     minute: int
     phase: Phase
     kind: str
     student_id: Identifier
     seat_id: int | None = None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ReservationDecision(Event):
+    """保留被拒绝者的裁决依据，不改变旧策略的事件结构。"""
+
+    record: ReservationRecord
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,6 +144,8 @@ class StudyRoomModel(Model):
         arrivals: Demand,
         departure_policy: DeparturePolicy | None = None,
         policy: ManagementPolicy = ManagementPolicy("P0"),
+        reservation_intents=(),
+        demand_id: str | None = None,
     ) -> None:
         if not isinstance(scenario_id, str) or not scenario_id.strip():
             raise ValueError("场景编号必须是非空字符串")
@@ -156,6 +173,15 @@ class StudyRoomModel(Model):
         self._arrivals = self._validate_arrivals(arrivals)
         self._patience = {a.student_id: a.patience_minutes
                           for batch in self._arrivals.values() for a in batch}
+        self.reservations = None
+        if policy.reservation is not None:
+            if policy.reservation.max_locks > rows * columns:
+                raise ValueError("预约上限超过有效容量")
+            intents = reservation_intents() if callable(reservation_intents) else reservation_intents
+            self.reservations = ReservationBook(
+                policy.reservation, intents, (a for batch in self._arrivals.values() for a in batch)
+            )
+            self._reservation_key = (scenario_id, seed, demand_id)
         self._departure_policy = departure_policy
         self.room = Room(rows, columns)
         super().__init__(rng=seed % (1 << 128))
@@ -276,6 +302,14 @@ class StudyRoomModel(Model):
         return [self.students[sid] for sid in sorted(self.students, key=_id_order)]
 
     def _snapshot(self) -> Snapshot:
+        if self.reservations is not None:
+            return ReservationSnapshot(
+                self.minute, tuple(self.room.seats.values()),
+                tuple(self._student_snapshot(s) for s in self._ordered_students()),
+                self.queue.snapshot(),
+                tuple(sorted(self.reservations.active.values(), key=lambda r: r.seat_id)),
+                self.reservations.rules.max_locks,
+            )
         return Snapshot(
             self.minute, tuple(self.room.seats.values()),
             tuple(self._student_snapshot(s) for s in self._ordered_students()),
@@ -373,10 +407,67 @@ class StudyRoomModel(Model):
             self._event("returned", student, seat)
 
     def _reservation_checkin(self) -> None:
-        """P0 保留第四阶段。"""
+        book = self.reservations
+        t = self.minute
+        if book is None or t >= self.T:
+            return
+        for sid, record in tuple(book.active.items()):
+            if record.intent.actual != t or t > record.deadline:
+                continue
+            student = StudentAgent(self, sid, t, book.baseline[sid].study_duration)
+            self.students[sid] = student
+            student.start_waiting(t)
+            self.room.check_in(record.seat_id, sid)
+            student.take_seat(record.seat_id, t)
+            book.close(sid, ReservationState.CHECKED_IN, t)
+            self._event("arrived", student)
+            self._event("reservation_checked_in", student, record.seat_id)
+            self._event("seated", student, record.seat_id)
 
     def _reservation_expiry(self) -> None:
-        """P0 保留第五阶段。"""
+        book = self.reservations
+        if book is None:
+            return
+        for sid, record in tuple(book.active.items()):
+            # T 边界撤销优先于自然失效，包括截止恰好等于 T 的锁。
+            if self.minute == self.T:
+                state = ReservationState.CANCELLED_AT_T
+            elif record.deadline == self.minute:
+                state = ReservationState.EXPIRED
+            else:
+                continue
+            self.room.cancel_reservation(record.seat_id, sid)
+            book.close(sid, state, self.minute)
+            self._reservation_event("reservation_" + state.value, sid, record.seat_id)
+
+    def _reservation_event(self, kind, sid, seat=None):
+        self._minute_events.append(Event(self.minute, self._phase(), kind, sid, seat))
+
+    def _lock_future_seats(self):
+        book = self.reservations
+        t = self.minute
+        if book is None or t >= self.T or t not in book.requests:
+            return
+        free = self.room.available_seats()
+        if free and self.queue.snapshot():
+            raise RuntimeError("普通队列尚未完成分配")
+        decisions = decide_reservations(
+            book.requests[t], (s.seat_id for s in free), book.rules.max_locks - len(book.active),
+            book.rules.grace_minutes, (self._reservation_key, t),
+        )
+        for record in decisions:
+            sid = record.intent.student_id
+            seat = record.seat_id
+            self._reservation_event("reservation_requested", sid, seat)
+            if record.intent.actual is None:
+                self._reservation_event("reservation_potential_absent", sid, seat)
+            book.register(record)
+            if record.state is ReservationState.LOCKED:
+                self.room.reserve(seat, sid)
+                kind = "reservation_locked"
+            else:
+                kind = "reservation_rejected_" + record.reason
+            self._minute_events.append(ReservationDecision(t, self._phase(), kind, sid, seat, record=record))
 
     def _expire_and_admit(self) -> None:
         t = self.minute
@@ -390,6 +481,13 @@ class StudyRoomModel(Model):
             self._event("abandoned", student)
         # 清场禁止新到达，但仍接收已在场且失座的返回者。
         batch = sorted(self._arrivals.get(t, ()), key=lambda a: _id_order(a.student_id)) if t < self.T else []
+        if self.reservations is not None and t < self.T:
+            book = self.reservations
+            batch = [a for a in batch if book.ordinary(a.student_id)]
+            for arrival in book.late.get(t, ()):
+                batch.append(arrival)
+                self._reservation_event("reservation_late", arrival.student_id)
+            batch.sort(key=lambda a: _id_order(a.student_id))
         agents = [StudentAgent(self, a.student_id, t, a.study_duration) for a in batch]
         self.queue.validate_arrivals(agents, t, {a.student_id: a.patience_minutes for a in batch})
         for student in agents:
@@ -407,6 +505,10 @@ class StudyRoomModel(Model):
     def _allocate(self) -> None:
         if self.minute >= self.T + self.L:
             return
+        self._allocate_ordinary()
+        self._lock_future_seats()
+
+    def _allocate_ordinary(self):
         seats = self.room.available_seats()
         ids = self.queue.eligible_student_ids(len(seats), self.minute)
         if not ids:
@@ -442,7 +544,18 @@ class StudyRoomModel(Model):
         self.queue.check_consistency(self.students)
         if set(self.agents) != set(self.students.values()):
             raise RuntimeError("Mesa 注册集合与活动学生索引不一致")
+        locks = self.reservations.active if self.reservations is not None else {}
+        if self.reservations is not None and len(locks) > self.reservations.rules.max_locks:
+            raise RuntimeError("超过预约上限")
+        if sum(s.state is SeatState.RESERVED for s in self.room.seats.values()) != len(locks):
+            raise RuntimeError("锁座数量与台账不符")
         for seat in self.room.seats.values():
+            if seat.state is SeatState.RESERVED:
+                lock = locks.get(seat.student_id)
+                if (lock is None or lock.seat_id != seat.seat_id or seat.student_id in self.students
+                        or lock.deadline <= self.minute or self.minute >= self.T):
+                    raise RuntimeError("预约座权与活动台账不一致")
+                continue
             if not seat.is_available:
                 student = self.students.get(seat.student_id)
                 state = StudentState.LEARNING if seat.state is SeatState.OCCUPIED else StudentState.AWAY

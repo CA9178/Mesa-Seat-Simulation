@@ -3,7 +3,9 @@
 from dataclasses import asdict
 from random import Random
 
-from ..config import AbsenceSpec, DemandSpec, Weights, fingerprint
+from ..simulation.reservation import ReservationIntent
+from ..strategies.reservation import reservation_rng
+from ..config import ReservationDemandSpec, AbsenceSpec, DemandSpec, Weights, fingerprint
 from ..simulation.model import Arrival, DeparturePolicy, StudentSnapshot
 from ..strategies.policy import ALIGNED, LEGACY
 
@@ -29,8 +31,28 @@ def generate_demand(spec: DemandSpec, rng: Random) -> tuple[Arrival, ...]:
     return tuple(entries)
 
 
-def demand_digest(arrivals: tuple[Arrival, ...]) -> str:
-    return fingerprint([asdict(a) for a in arrivals])
+def generate_intents(spec: ReservationDemandSpec, arrivals, scenario_id, seed, version):
+    # 基础到达已生成。各抽样用途按人派生，不依赖执行顺序、策略或抽样次数。
+    identity = (scenario_id, seed, version, "reservation-v1")
+    intents = []
+    for arrival in arrivals:
+        sid = arrival.student_id
+        willing = reservation_rng(identity, sid, "willing").random() < spec.probability
+        lead = _draw(spec.lead_minutes, reservation_rng(identity, sid, "lead"))
+        draw = reservation_rng(identity, sid, "attendance").random()
+        if draw < spec.no_show_probability:
+            delay = None
+        elif draw < spec.no_show_probability + spec.delay_probability:
+            delay = _draw(spec.delay_minutes, reservation_rng(identity, sid, "delay"))
+        else:
+            delay = 0
+        intents.append(ReservationIntent(sid, arrival.arrival_time, willing, lead, delay))
+    return tuple(intents)
+
+
+def demand_digest(arrivals: tuple[Arrival, ...], intents=None) -> str:
+    base = [asdict(a) for a in arrivals]
+    return fingerprint(base if intents is None else [base, [asdict(i) for i in intents]])
 
 
 def make_departure_policy(spec: AbsenceSpec | None, *, behavior_version: str = LEGACY,

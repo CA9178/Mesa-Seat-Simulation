@@ -10,6 +10,7 @@ from pathlib import Path
 
 from .analysis.descriptive import MetricKey
 from .simulation.model import Arrival
+from .simulation.reservation import ReservationRules
 from .strategies.policy import ALIGNED, LEGACY, ManagementPolicy, resolve_policy
 
 
@@ -138,6 +139,26 @@ class AbsenceSpec:
 
 
 @dataclass(frozen=True, slots=True)
+class ReservationDemandSpec:
+    probability: float
+    lead_minutes: Weights
+    no_show_probability: float
+    delay_probability: float
+    delay_minutes: Weights
+
+    def __post_init__(self):
+        for name in ("probability", "no_show_probability", "delay_probability"):
+            value = getattr(self, name)
+            if type(value) not in (float, int) or not 0 <= value <= 1:
+                raise ValueError("预约概率必须在 [0,1] 内")
+            object.__setattr__(self, name, float(value) or 0.0)
+        if self.no_show_probability + self.delay_probability > 1:
+            raise ValueError("未到与延迟概率之和不能超过 1")
+        for name in ("lead_minutes", "delay_minutes"):
+            object.__setattr__(self, name, _weights(getattr(self, name), name))
+
+
+@dataclass(frozen=True, slots=True)
 class ScenarioConfig:
     scenario_id: str
     strategy_id: str
@@ -153,17 +174,29 @@ class ScenarioConfig:
     holding_limit_minutes: int | None = None
     strategy_version: str = "v1"
     behavior_version: str | None = None
+    reservation_demand: ReservationDemandSpec | None = None
+    reservation: ReservationRules | None = None
 
     def __post_init__(self):
         _text(scenario_id=self.scenario_id, source=self.source, assumptions=self.assumptions,
               generator_version=self.generator_version)
-        resolve_policy(self.strategy_id, self.holding_limit_minutes, self.strategy_version)
+        if self.reservation_demand is not None:
+            spec = _object(ReservationDemandSpec, self.reservation_demand)
+            object.__setattr__(self, "reservation_demand", spec)
+        if self.reservation is not None:
+            object.__setattr__(self, "reservation", _object(ReservationRules, self.reservation))
+            if self.reservation_demand is None:
+                raise ValueError("缺少共享预约需求")
+        resolve_policy(self.strategy_id, self.holding_limit_minutes, self.strategy_version,
+                       reservation=self.reservation)
         if self.behavior_version not in (None, LEGACY, ALIGNED):
             raise ValueError("未知行为版本")
-        if self.strategy_id == "P1" and self.behavior_version == LEGACY:
-            raise ValueError("P1 需要按学习进度对齐的行为版本")
+        if (self.strategy_id != "P0" or self.reservation_demand) and self.behavior_version == LEGACY:
+            raise ValueError("对照组需要按学习进度对齐的行为版本")
         for name in ("rows", "columns", "T", "L"):
             _int(getattr(self, name), name, 0 if name == "L" else 1)
+        if self.reservation and self.reservation.max_locks > self.rows * self.columns:
+            raise ValueError("超过有效座位容量")
         demand = _object(DemandSpec, self.demand)
         if demand.arrivals is not None:
             if any(a.arrival_time >= self.T for a in demand.arrivals):
@@ -176,15 +209,18 @@ class ScenarioConfig:
 
     @property
     def policy(self) -> ManagementPolicy:
-        return resolve_policy(self.strategy_id, self.holding_limit_minutes, self.strategy_version)
+        return resolve_policy(self.strategy_id, self.holding_limit_minutes, self.strategy_version,
+                              reservation=self.reservation)
 
     @property
     def effective_behavior_version(self) -> str:
-        return self.behavior_version or (LEGACY if self.strategy_id == "P0" else ALIGNED)
+        return self.behavior_version or (LEGACY if self.strategy_id == "P0" and not self.reservation_demand else ALIGNED)
 
     @property
     def config_id(self) -> str:
         payload = asdict(self)
+        if self.reservation_demand is None:
+            del payload["reservation_demand"], payload["reservation"]
         if self.effective_behavior_version == LEGACY:
             # 历史 P0 的三个新增字段均有唯一含义，沿用原规范化字节。
             for name in ("holding_limit_minutes", "strategy_version", "behavior_version"):
@@ -201,7 +237,9 @@ class ScenarioConfig:
                        absence=asdict(self.absence) if self.absence else None)
         if self.effective_behavior_version != LEGACY:
             payload["behavior_version"] = self.effective_behavior_version
-        if self.demand.arrivals is None:
+        if self.reservation_demand is not None:
+            payload.update(reservation_demand=asdict(self.reservation_demand), reservation_version="v1")
+        if self.demand.arrivals is None or self.reservation_demand is not None:
             payload.update(scenario_id=self.scenario_id, seed=seed, T=self.T)
         return fingerprint(payload)
 
@@ -224,7 +262,7 @@ class ExperimentConfig:
         if not scenarios or len({(s.scenario_id, s.strategy_id) for s in scenarios}) != len(scenarios):
             raise ValueError("scenarios 不能为空或重复场景与策略组合")
         # 同场景比较必须使用相同的潜在行为版本，不能把旧 P0 的顺序流混入实验。
-        paired = {s.scenario_id for s in scenarios if s.strategy_id == "P1"}
+        paired = {s.scenario_id for s in scenarios if s.strategy_id != "P0" or s.reservation_demand}
         scenarios = tuple(
             replace(s, behavior_version=ALIGNED)
             if s.scenario_id in paired and s.behavior_version is None else s
@@ -233,9 +271,9 @@ class ExperimentConfig:
         common = {}
         for scene in scenarios:
             if scene.scenario_id in paired:
-                baseline = replace(scene, strategy_id="P0", holding_limit_minutes=None)
+                baseline = replace(scene, strategy_id="P0", holding_limit_minutes=None, reservation=None)
                 if common.setdefault(scene.scenario_id, baseline) != baseline:
-                    raise ValueError("同场景策略只能改变策略编号和暂离保留期限，共同条件或行为版本不同")
+                    raise ValueError("同场景策略只能改变策略编号、暂离保留期限及锁座规则，共同条件或行为版本不同")
         if not seeds or any(type(s) is not int for s in seeds) or len(set(seeds)) != len(seeds):
             raise ValueError("seeds 必须是非空且不重复的整数序列")
         if not metrics or len(set(metrics)) != len(metrics):

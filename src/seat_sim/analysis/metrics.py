@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 
 from ..simulation.model import Failure, MinuteRecord, Phase, Snapshot
+from ..simulation.reservation import ReservationState
 from ..simulation.seat import Identifier, SeatState
 from ..simulation.student import ExitReason, StudentState, WaitOutcome, WaitRecord
 from .collector import RunData
@@ -170,11 +171,22 @@ def _validate_snapshot(snapshot: Snapshot, capacity: int) -> None:
         raise ValueError(f"快照 {snapshot.minute} 的学生编号或容量不一致")
     if len({seat.seat_id for seat in snapshot.seats}) != capacity:
         raise ValueError(f"快照 {snapshot.minute} 的座位编号重复")
+    locks = getattr(snapshot, "locks", ())
+    reserved = {r.seat_id: r.intent.student_id for r in locks}
+    if (len(reserved) != len(locks) or len(set(reserved.values())) != len(locks)
+            or not len(locks) <= getattr(snapshot, "max_locks", 0) <= capacity
+            or any(r.state is not ReservationState.LOCKED or not r.minute <= snapshot.minute <= r.deadline
+                   for r in locks)):
+        raise ValueError("预约快照锁额、归属或期限错误")
     owners = {}
     for seat in snapshot.seats:
         if seat.state is SeatState.FREE:
             if seat.student_id is not None:
                 raise ValueError("空闲座位存在归属")
+            continue
+        if seat.state is SeatState.RESERVED:
+            if seat.student_id in students or reserved.pop(seat.seat_id, None) != seat.student_id:
+                raise ValueError("预约座位与预约记录不一致")
             continue
         expected = {SeatState.OCCUPIED: StudentState.LEARNING, SeatState.HELD: StudentState.AWAY}
         student = students.get(seat.student_id)
@@ -184,6 +196,8 @@ def _validate_snapshot(snapshot: Snapshot, capacity: int) -> None:
         ):
             raise ValueError(f"快照 {snapshot.minute} 的座位归属不一致")
         owners[student.student_id] = seat.seat_id
+    if reserved:
+        raise ValueError("存在没有实际锁座的预约")
     queue = {entry.student_id: entry for entry in snapshot.queue}
     waiting = {s.student_id for s in students.values() if s.state is StudentState.WAITING}
     if len(queue) != len(snapshot.queue) or set(queue) != waiting:
@@ -229,16 +243,17 @@ def _interval_metrics(records: tuple[MinuteRecord, ...], capacity: int) -> tuple
     free = counts[SeatState.FREE]
     occupied = counts[SeatState.OCCUPIED]
     held = counts[SeatState.HELD]
+    reserved = counts[SeatState.RESERVED]
     available = capacity * n
     return (
         _ratio("utilization_rate", occupied, available, "ratio"),
-        _ratio("occupancy_rate", occupied + held, available, "ratio"),
+        _ratio("occupancy_rate", occupied + held + reserved, available, "ratio"),
         _ratio("held_idle_rate", held, available, "ratio"),
-        _ratio("reserved_idle_rate", 0, available, "ratio"),
+        _ratio("reserved_idle_rate", reserved, available, "ratio"),
         _count("free_seat_minutes", free, "seat_minutes", n),
         _count("learning_seat_minutes", occupied, "seat_minutes", n),
         _count("held_seat_minutes", held, "seat_minutes", n),
-        _count("reserved_seat_minutes", 0, "seat_minutes", n),
+        _count("reserved_seat_minutes", reserved, "seat_minutes", n),
         _ratio("mean_queue_length", waiting, n, "students"),
         MetricValue("max_queue_length", peak if n else None, None, None, n, "students",
                     None if n else "no_samples"),
@@ -420,6 +435,20 @@ def _boundary_metrics(snapshot: Snapshot) -> tuple[MetricValue, ...]:
     )
 
 
+RESERVATION_EVENTS = (
+    "reservation_requested", "reservation_locked", "reservation_checked_in",
+    "reservation_expired", "reservation_cancelled_at_t", "reservation_late",
+    "reservation_potential_absent", "reservation_rejected_conflict",
+    "reservation_rejected_capacity", "reservation_rejected_no_seat",
+)
+
+
+def _reservation_counts(data, phase=None):
+    # 潜在未到按已申请者记录，可能被拒绝。自然到期与实际迟到为两个独立事件。
+    counts = Counter(e.kind for e in data.events if phase is None or e.phase == phase)
+    return tuple(_count(name, counts[name], "events") for name in RESERVATION_EVENTS)
+
+
 def compute_metrics(run_data: RunData, *, timing: TimingInput | None = None) -> MetricsResult:
     """确定性地复算窗口与清场指标，失败数据不具备正式策略汇总资格。"""
     data = run_data
@@ -457,7 +486,7 @@ def compute_metrics(run_data: RunData, *, timing: TimingInput | None = None) -> 
             + _outcome_metrics(counts["main"], main_closed, len(arrivals), lost["main"])
             + (MetricValue("average_waiting_time", first.value, first.numerator,
                            first.denominator, first.sample_count, first.unit, first.availability_reason),)
-            + _boundary_metrics(boundary),
+            + _reservation_counts(data, "main") + _boundary_metrics(boundary),
             groups,
         )
 
@@ -469,6 +498,7 @@ def compute_metrics(run_data: RunData, *, timing: TimingInput | None = None) -> 
         clearance_phase = PhaseMetrics(
             "clearance", len(clearance_records), _interval_metrics(clearance_records, data.capacity)
             + _outcome_metrics(counts["clearance"], clearance_closed, len(arrivals), lost["clearance"])
+            + _reservation_counts(data, "clearance")
             + (_boundary_metrics(final) if final is not None else ()),
             groups, None if cleared else "partial_clearance",
         )
@@ -480,6 +510,8 @@ def compute_metrics(run_data: RunData, *, timing: TimingInput | None = None) -> 
     )
     run = _outcome_metrics(counts["main"] + counts["clearance"], facts, len(arrivals),
                            lost["main"] | lost["clearance"]) if main_complete else ()
+    if main_complete:
+        run += _reservation_counts(data)
     return MetricsResult(
         data.run_id, "V1.2", status, main, clearance, run, data.failure, _timing_metrics(timing),
         len(main_records), len(arrivals), sum(counts["main"].values()),

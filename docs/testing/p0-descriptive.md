@@ -1,5 +1,27 @@
 # Statistics 第二阶段 A～F 开发与验收报告
 
+## Persistence 验收后的 A～F 复验与补充
+
+本轮基线为 431 项。复用已有 descriptive.py 和专项测试，按 [设计第 7～9 节](../design/statistics-design.md) 核对。下方旧阶段报告及其数量为历史记录。
+
+|阶段|接口、规则与本次证据|
+|---|---|
+|A|冻结 MetricKey 指定名称、窗口、单位、版本和等待组及维度。_extract_metric 唯一匹配 main、clearance、run 的目标来源。SamplePoint 保留身份、值、分子、分母、内部样本数。新增 test_metric_conflict_identifies_selected_attempt，核对 MetricContractError 的异常备注包含所选 slot_id、run_id 和指标键。|
+|B|prepare_samples(records, metric, *, plan) 复用 resolve_experiment，按实验、用途、场景、策略、配置分组。保留空槽、未采用尝试及诊断。正式选定数等于成功、失败、未完成和执行失败之和。成功再分有效、缺失及无效。缺失字段与 None 分列原因，零有效，非法类型和非有限值排除。同一摘要跨比较组复用需求时抛出冲突。|
+|C|summarize_runs(records, metric, *, plan, confidence_level=0.95) 返回冻结 DescriptiveSummary 元组。有效运行各占一份，均值 Σx/n，样本方差 Σ(x−均值)²/(n−1)，标准差为方差平方根。排序取中位数，偶数取中间两数均值。原始分子分母只供追溯。|
+|D|双侧区间为均值 ± t(0.975,n−1) × 标准差/√n。空组描述量为空，单样本仅均值和中位数可用，零方差区间退化为点。正方差延迟加载 SciPy，模拟依赖缺失时保留描述量与 SCIPY_UNAVAILABLE。|
+|E|新增 test_real_p0_restored_selection_and_windows。真实 P0 经 Runner、Collector、Metrics 和 ExperimentStore 重开后，两个槽位三次尝试仅选两次。单人学三分钟，主窗两分钟，main、clearance、run 完成人数均值依次 0、1、1。显式换选后核对纳入与排除的 run_id 对调，逆序输入等值且原批次未改动。|
+|F|项目根目录执行下列命令。逐项对照 p0-persistence.log，原 431 项全部保留，本轮增加上表两项。|
+
+```powershell
+.\.venv\Scripts\python.exe -B -m pytest -p no:cacheprovider -v tests/test_descriptive.py
+.\.venv\Scripts\python.exe -B -m pytest -p no:cacheprovider -v tests
+```
+
+[专项日志](p0-descriptive-current-unit.log) 62 passed in 1.61s。[完整回归日志](p0-descriptive-current.log) 433 passed in 9.14s。两份日志按 Git 规则忽略。
+
+本轮修改 src/seat_sim/analysis/descriptive.py、tests/test_descriptive.py 和本报告。descriptive.py 开始时已有预约事件支持。本轮仅补充冲突诊断，最终 SHA-256 为 BB127771F8A9C4A3C36044E7A3DB36538AC38C050C639EF81976F86952AA2ED3。其余 23 个源码文件哈希均匹配 Persistence 报告。原工作区已有其他阶段改动，未提交。
+
 ## 阶段 F 最终回归
 
 **建议通过第二阶段验收，保留一项诊断改进。** 没有发现影响样本纳入或公式正确性的故障。未修改源码、测试、配置及依赖，未执行正式实验。

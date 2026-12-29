@@ -23,6 +23,9 @@ from seat_sim.analysis.statistics import (
 )
 from seat_sim.simulation.model import Arrival, Failure, StudyRoomModel
 from seat_sim.simulation.seat import SeatState
+from seat_sim.config import DemandSpec, ExperimentConfig, ScenarioConfig
+from seat_sim.experiments.persistence import ExperimentStore
+from seat_sim.experiments.runner import summarize_batch
 
 
 def key(name="utilization_rate", scope="main", unit="ratio", **kwargs):
@@ -208,6 +211,16 @@ def attempt(slot, result, run_id=None):
         return ExperimentRecord(slot.slot_id, identity, None,
                                 ExecutionDiagnostic("setup", "ValueError", "bad input"))
     return ExperimentRecord(slot.slot_id, identity, replace(result, run_id=identity.run_id))
+
+
+def test_metric_conflict_identifies_selected_attempt(result):
+    slot = planned(7)
+    records = [attempt(slot, result, "history"),
+               attempt(slot, replace(result, definition_version="unknown"))]
+    with pytest.raises(MetricContractError) as error:
+        prepare_samples(records, key(), plan=ExperimentPlan((slot,)))
+    note, = error.value.__notes__
+    assert "slot_id=s7" in note and "run_id=r7" in note and repr(key()) in note
 
 
 def test_group_counts_and_reasons(result):
@@ -632,3 +645,35 @@ def test_real_replay_and_random_stream_isolation():
     (second,) = summarize_runs([repeated], key(), plan=replay_plan)
     assert second.samples[0].value == summary[0].samples[0].value
     assert summary == summarize_runs([record], key(), plan=plan)
+
+
+def test_real_p0_restored_selection_and_windows(tmp_path):
+    # 主窗学习两分钟，清场继续一分钟。每次重读只汇总当前正式尝试。
+    scene = ScenarioConfig("room", "P0", 1, 1, 2, 2,
+                           DemandSpec(arrivals=[Arrival("A", 0, 3, 1)]),
+                           None, "fixture", "single seat", "v1")
+    main = key("completed_students", "main", "students")
+    clearance = key("completed_students", "clearance", "students")
+    run = key("completed_students", "run", "students")
+    config = ExperimentConfig("experiment", "comparison", "test", (scene,), (7, 8),
+                              (main, clearance, run))
+    store = ExperimentStore.create(tmp_path, config)
+    first, other = store.resume().plan.slots
+    retry = store.retry(first.slot_id).attempts[-1].run_id
+    for selected, excluded in ((first.selected_run_id, retry), (retry, first.selected_run_id)):
+        batch = ExperimentStore.open(tmp_path).load_batch()
+        before = deepcopy(batch)
+        summaries = summarize_batch(batch)
+        for metric, expected in ((main, 0), (clearance, 1), (run, 1)):
+            summary, = summaries[metric]
+            assert summary.n == 2 and summary.counts.attempt_count == 3
+            assert {p.identity.run_id for p in summary.samples} == {selected, other.selected_run_id}
+            exclusion, = summary.exclusions
+            assert exclusion.run_id == excluded and exclusion.reason is ExclusionReason.NOT_SELECTED
+            assert summary.mean == summary.median == expected
+            assert summary.variance == summary.std == 0
+            assert summary.confidence_interval == (expected, expected)
+            assert (summary,) == summarize_runs(reversed(batch.records), metric, plan=batch.plan)
+        assert batch == before
+        if selected != retry:
+            store.select_run(first.slot_id, retry, "explicit selection")

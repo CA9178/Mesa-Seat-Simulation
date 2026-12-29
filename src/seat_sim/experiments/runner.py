@@ -15,7 +15,8 @@ from ..analysis.statistics import (
 )
 from ..config import ExperimentConfig, ScenarioConfig, fingerprint, validate_config
 from ..simulation.model import Arrival, StudyRoomModel
-from .scenarios import demand_digest, generate_demand, make_departure_policy
+from ..simulation.reservation import ReservationIntent
+from .scenarios import generate_intents, demand_digest, generate_demand, make_departure_policy
 from .timing import DispatchTimer
 
 
@@ -27,6 +28,17 @@ class RunOutcome:
     demand_digest: str | None
     random_seeds: tuple[tuple[str, int], ...]
     diagnostics: tuple[ExecutionDiagnostic, ...]
+    reservation_intents: tuple[ReservationIntent, ...] | None = None
+
+    @property
+    def willing_count(self):
+        if self.reservation_intents is None:
+            return None
+        return sum(i.willing for i in self.reservation_intents)
+
+    @property
+    def willingness_rate(self):
+        return self.willing_count / len(self.reservation_intents) if self.reservation_intents else None
 
 
 def _slot_id(pair: PairKey, strategy_id: str) -> str:
@@ -44,11 +56,13 @@ def build_plan(config: ExperimentConfig) -> ExperimentPlan:
                            seed, scenario.demand_id(seed))
             slots.append(ExpectedSlot(_slot_id(pair, scenario.strategy_id), pair,
                                       config.purpose, scenario.strategy_id, cid))
-    # ExperimentConfig 已逐字段核对同场景的共同条件。仅授权已实现的两个差异字段。
+    # ExperimentConfig 已逐字段核对同场景的共同条件。仅授权启用的差异字段。
     approvals = ()
     if len({s.scenario_id for s in config.scenarios}) < len(config.scenarios):
-        approvals = (ConfigurationApproval(config.experiment_id, config.comparison_id,
-                                           ("strategy_id", "holding_limit_minutes")),)
+        fields = ("strategy_id", "holding_limit_minutes")
+        if any(s.reservation for s in config.scenarios):
+            fields += ("reservation",)
+        approvals = (ConfigurationApproval(config.experiment_id, config.comparison_id, fields),)
     plan = ExperimentPlan(tuple(slots), approvals)
     resolve_experiment(plan, ())
     return plan
@@ -78,7 +92,7 @@ def run_one(scenario: ScenarioConfig, slot: ExpectedSlot, *, run_id: str | None 
 
 def _execute(scenario: ScenarioConfig, slot_id: str, identity: RunIdentity,
              clock_ns: Callable[[], int], replay: RunOutcome | None = None) -> RunOutcome:
-    arrivals = None
+    arrivals = intents = None
     digest = None
     seeds = ()
     data = metrics = None
@@ -86,15 +100,19 @@ def _execute(scenario: ScenarioConfig, slot_id: str, identity: RunIdentity,
     stage = "setup"
 
     def demand(rng):
-        nonlocal arrivals, digest, stage
+        nonlocal arrivals, digest, stage, intents
         stage = "demand"
         if replay is not None:
             if replay.record.identity.pair_key != identity.pair_key or replay.arrivals is None:
                 raise ValueError("重放需求身份不匹配")
             arrivals = replay.arrivals
+            intents = replay.reservation_intents
         else:
             arrivals = generate_demand(scenario.demand, rng)
-        digest = demand_digest(arrivals)
+            if scenario.reservation_demand is not None:
+                intents = generate_intents(scenario.reservation_demand, arrivals, scenario.scenario_id,
+                                           identity.seed, scenario.generator_version)
+        digest = demand_digest(arrivals, intents)
         if replay is not None and digest != replay.demand_digest:
             raise ValueError("重放需求内容摘要不匹配")
         stage = "model"
@@ -110,7 +128,7 @@ def _execute(scenario: ScenarioConfig, slot_id: str, identity: RunIdentity,
         model = StudyRoomModel(
             scenario_id=scenario.scenario_id, seed=identity.seed, rows=scenario.rows,
             columns=scenario.columns, T=scenario.T, L=scenario.L, arrivals=demand,
-            policy=scenario.policy,
+            policy=scenario.policy, reservation_intents=lambda: intents, demand_id=identity.demand_id,
             departure_policy=make_departure_policy(
                 scenario.absence, behavior_version=identity.behavior_version,
                 scenario_id=identity.scenario_id, demand_id=identity.demand_id, seed=identity.seed,
@@ -139,7 +157,7 @@ def _execute(scenario: ScenarioConfig, slot_id: str, identity: RunIdentity,
         diagnose(exc)
 
     record = ExperimentRecord(slot_id, identity, metrics, errors[0] if errors else None)
-    return RunOutcome(record, data, arrivals, digest, seeds, tuple(errors))
+    return RunOutcome(record, data, arrivals, digest, seeds, tuple(errors), intents)
 
 
 @dataclass(frozen=True, slots=True)
