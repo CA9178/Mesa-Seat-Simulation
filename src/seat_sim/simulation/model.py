@@ -1,0 +1,406 @@
+"""Mesa 3.5.5 的 P0 分钟调度与原始状态记录。"""
+
+import json
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
+from random import Random
+from types import MappingProxyType
+from typing import Literal
+
+from mesa import Model
+
+from ..strategies.selection import SelectionResult, select_seats
+from .queue import QueueEntry, WaitingQueue
+from .room import Room
+from .seat import Identifier, Seat, SeatState, _check_id
+from .student import ExitReason, StudentAgent, StudentState, WaitRecord
+
+type Phase = Literal["main", "clearance"]
+
+
+@dataclass(frozen=True, slots=True)
+class Arrival:
+    student_id: Identifier
+    arrival_time: int
+    study_duration: int
+    patience_minutes: int
+
+
+@dataclass(frozen=True, slots=True)
+class StudentSnapshot:
+    student_id: Identifier
+    state: StudentState
+    arrival_time: int
+    study_duration: int
+    remaining_study_time: int
+    seat_id: int | None
+    wait_start_time: int | None
+    away_start_time: int | None
+    return_time: int | None
+    wait_history: tuple[WaitRecord, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class Snapshot:
+    minute: int
+    seats: tuple[Seat, ...]
+    students: tuple[StudentSnapshot, ...]
+    queue: tuple[QueueEntry, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class Event:
+    minute: int
+    phase: Phase
+    kind: str
+    student_id: Identifier
+    seat_id: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ExitRecord:
+    student: StudentSnapshot
+    seat_id: int | None
+    minute: int
+    phase: Phase
+    reason: ExitReason
+
+
+@dataclass(frozen=True, slots=True)
+class MinuteRecord:
+    phase: Phase
+    start: int
+    end: int
+    snapshot: Snapshot
+    selection: SelectionResult | None
+
+
+@dataclass(frozen=True, slots=True)
+class Failure:
+    minute: int
+    stage: int
+    exception_type: str
+    message: str
+
+
+type DeparturePolicy = Callable[[int, StudentSnapshot, Random], int | None]
+type Demand = Iterable[Arrival] | Callable[[Random], Iterable[Arrival]]
+
+
+def _integer(value: int, label: str, minimum: int) -> None:
+    if type(value) is not int or value < minimum:
+        raise ValueError(f"{label}必须是大于或等于 {minimum} 的整数")
+
+
+def _id_order(student_id: Identifier) -> tuple[bool, Identifier]:
+    return isinstance(student_id, str), student_id
+
+
+class StudyRoomModel(Model):
+    """通过 initialize 和 advance_one_minute 运行单场 P0 仿真。"""
+
+    def __init__(
+        self,
+        *,
+        scenario_id: str,
+        seed: int,
+        rows: int,
+        columns: int,
+        T: int,
+        L: int,
+        arrivals: Demand,
+        departure_policy: DeparturePolicy | None = None,
+    ) -> None:
+        if not isinstance(scenario_id, str) or not scenario_id.strip():
+            raise ValueError("场景编号必须是非空字符串")
+        if type(seed) is not int:
+            raise ValueError("种子必须是整数")
+        for value, label, minimum in (
+            (rows, "行数", 1), (columns, "列数", 1), (T, "主窗口长度", 1), (L, "清场上限", 0)
+        ):
+            _integer(value, label, minimum)
+        if departure_policy is not None and not callable(departure_policy):
+            raise ValueError("暂离决策必须可调用")
+        self.random_seeds = MappingProxyType({
+            name: Random(json.dumps([scenario_id, seed, name])).getrandbits(128)
+            for name in ("demand", "behavior", "queue", "selection")
+        })
+        self._demand_rng = Random(self.random_seeds["demand"])
+        self._behavior_rng = Random(self.random_seeds["behavior"])
+        self._selection_rng = Random(self.random_seeds["selection"])
+        # FIFO 以队列子种子派生每分钟专属流，保留已验收的整批排序规则。
+        self.queue = WaitingQueue(scenario_id, self.random_seeds["queue"])
+        self.T, self.L = T, L
+        self._arrivals = self._validate_arrivals(arrivals)
+        self._departure_policy = departure_policy
+        self.room = Room(rows, columns)
+        super().__init__(rng=seed % (1 << 128))
+        # Mesa 已捕获子类的 step 回调，这里保留它的公开步进包装器。
+        self._mesa_step = self.step
+        self.step = self.advance_one_minute
+        self.students: dict[Identifier, StudentAgent] = {}
+        self.minute = 0
+        self.initialized = False
+        self.main_snapshot: Snapshot | None = None
+        self.final_snapshot: Snapshot | None = None
+        self.stop_reason: str | None = None
+        self.failure: Failure | None = None
+        self.clearance_minutes: int | None = None
+        self.intervals: list[MinuteRecord] = []
+        self.events: list[Event] = []
+        self.exits: list[ExitRecord] = []
+
+    def _validate_arrivals(self, arrivals: Demand) -> dict[int, list[Arrival]]:
+        source = arrivals(self._demand_rng) if callable(arrivals) else arrivals
+        try:
+            entries = iter(source)
+        except TypeError as exc:
+            raise ValueError("需求必须提供可迭代的 Arrival 序列") from exc
+        batches: dict[int, list[Arrival]] = {}
+        seen = set()
+        for arrival in entries:
+            if not isinstance(arrival, Arrival):
+                raise ValueError("需求项必须是 Arrival")
+            _check_id(arrival.student_id)
+            _integer(arrival.arrival_time, "到达时间", 0)
+            _integer(arrival.study_duration, "学习时长", 1)
+            _integer(arrival.patience_minutes, "等待期限", 1)
+            if arrival.arrival_time >= self.T or arrival.student_id in seen:
+                raise ValueError("到达必须在主窗口内，且学生编号全程唯一")
+            seen.add(arrival.student_id)
+            batches.setdefault(arrival.arrival_time, []).append(arrival)
+        return batches
+
+    def initialize(self) -> None:
+        if self.initialized or self.failure is not None:
+            raise RuntimeError("模型不能重复初始化")
+        self.initialized = True
+        self._process_minute(0)
+
+    def advance_one_minute(self) -> None:
+        if not self.initialized or not self.running:
+            raise RuntimeError("仅已初始化且运行中的模型可以推进")
+        self._mesa_step()
+
+    def step(self) -> None:
+        """Mesa 包装器在时间推进后调用的业务回调。"""
+        if not self.initialized or not self.running:
+            raise RuntimeError("当前模型状态不允许步进")
+        self._process_minute(self.minute + 1)
+
+    def _process_minute(self, t: int) -> None:
+        self.minute = t
+        self._stage = 1
+        self._minute_events: list[Event] = []
+        self._minute_exits: list[ExitRecord] = []
+        self._selection: SelectionResult | None = None
+        try:
+            if self.time != t or self.steps != t:
+                raise RuntimeError("Mesa 时钟与业务分钟不一致")
+            stages = (
+                self._settle_learning, self._start_absences, self._return_students,
+                self._reservation_checkin, self._reservation_expiry,
+                self._expire_and_admit, self._allocate, self.check_consistency,
+            )
+            for number, stage in enumerate(stages, 1):
+                self._stage = number
+                stage()
+                if number == 1 and t == self.T:
+                    # 截止时先结算最后一个主区间，再冻结清场前的仍等待学生。
+                    self.main_snapshot = self._snapshot()
+            self._record_minute()
+        except Exception as exc:
+            self.failure = Failure(t, self._stage, type(exc).__name__, str(exc))
+            self.stop_reason = "failed"
+            self.running = False
+            raise
+
+    @staticmethod
+    def _student_snapshot(student: StudentAgent) -> StudentSnapshot:
+        return StudentSnapshot(
+            student.student_id, student.state, student.arrival_time, student.study_duration,
+            student.remaining_study_time, student.seat_id, student.wait_start_time,
+            student.away_start_time, student.return_time, student.wait_history,
+        )
+
+    def _ordered_students(self) -> list[StudentAgent]:
+        return [self.students[sid] for sid in sorted(self.students, key=_id_order)]
+
+    def _snapshot(self) -> Snapshot:
+        return Snapshot(
+            self.minute, tuple(self.room.seats.values()),
+            tuple(self._student_snapshot(s) for s in self._ordered_students()),
+            self.queue.snapshot(),
+        )
+
+    def _phase(self) -> Phase:
+        # 在 T 结算完成的学习属于最后一个主区间，其余 T 时刻事件属于清场。
+        if self.minute < self.T or (self.minute == self.T and self._stage == 1):
+            return "main"
+        return "clearance"
+
+    def _event(self, kind: str, student: StudentAgent, seat: int | None = None) -> None:
+        self._minute_events.append(Event(self.minute, self._phase(), kind, student.student_id, seat))
+
+    def _archive_and_remove(self, student: StudentAgent, seat: int | None) -> None:
+        reason = student.exit_reason
+        if reason is None:
+            raise RuntimeError("归档前必须完成学生退出")
+        record = ExitRecord(
+            self._student_snapshot(student), seat, self.minute, self._phase(), reason
+        )
+        student.remove()
+        del self.students[student.student_id]
+        self._minute_exits.append(record)
+
+    def _require_seat(self, student: StudentAgent, expected: SeatState) -> int:
+        if student.seat_id is None:
+            raise RuntimeError("学生缺少座位编号")
+        seat = self.room.get_seat(student.seat_id)
+        if seat.state is not expected or seat.student_id != student.student_id:
+            raise RuntimeError("实际座位状态或归属与学生不一致")
+        return student.seat_id
+
+    def _settle_learning(self) -> None:
+        if self.minute == 0:
+            return
+        learning = [s for s in self._ordered_students() if s.state is StudentState.LEARNING]
+        seats = [self._require_seat(s, SeatState.OCCUPIED) for s in learning]
+        for student, seat in zip(learning, seats, strict=True):
+            if student.study_one_minute(self.minute) == 0:
+                self.room.release(seat, student.student_id)
+                student.complete_study(self.minute)
+                self._archive_and_remove(student, seat)
+                self._event("released", student, seat)
+                self._event("completed", student, seat)
+
+    def _start_absences(self) -> None:
+        if self.minute >= self.T or self._departure_policy is None:
+            return
+        pending = []
+        for student in self._ordered_students():
+            if student.state is StudentState.LEARNING:
+                due = self._departure_policy(
+                    self.minute, self._student_snapshot(student), self._behavior_rng
+                )
+                if due is not None:
+                    _integer(due, "计划返回时间", self.minute)
+                    pending.append((student, self._require_seat(student, SeatState.OCCUPIED), due))
+        for student, seat, due in pending:
+            self.room.hold(seat, student.student_id)
+            student.leave_temporarily(self.minute, due)
+            self._event("held", student, seat)
+
+    def _return_students(self) -> None:
+        returning = []
+        for student in self._ordered_students():
+            if student.state is StudentState.AWAY:
+                if student.return_time is None or student.return_time < self.minute:
+                    raise RuntimeError("暂离学生缺少有效返回时刻")
+                if student.return_time == self.minute:
+                    returning.append((student, self._require_seat(student, SeatState.HELD)))
+        for student, seat in returning:
+            self.room.resume(seat, student.student_id)
+            student.return_from_away(self.minute)
+            self._event("returned", student, seat)
+
+    def _reservation_checkin(self) -> None:
+        """P0 保留第四阶段。"""
+
+    def _reservation_expiry(self) -> None:
+        """P0 保留第五阶段。"""
+
+    def _expire_and_admit(self) -> None:
+        t = self.minute
+        for entry in self.queue.expired_entries(t):
+            student = self.students[entry.student_id]
+            if student.has_seat or student.wait_start_time != entry.enqueue_time:
+                raise RuntimeError("超时学生的持座或等待记录不一致")
+            student.abandon_waiting(t)
+            self.queue.confirm_abandoned(student, t)
+            self._archive_and_remove(student, None)
+            self._event("abandoned", student)
+        if t >= self.T:
+            return
+        batch = sorted(self._arrivals.get(t, ()), key=lambda a: _id_order(a.student_id))
+        agents = [StudentAgent(self, a.student_id, t, a.study_duration) for a in batch]
+        patience = {a.student_id: a.patience_minutes for a in batch}
+        self.queue.validate_arrivals(agents, t, patience)
+        for student in agents:
+            student.start_waiting(t)
+            self.students[student.student_id] = student
+        self.queue.enqueue_batch(agents, t, patience)
+        for student in agents:
+            self._event("arrived", student)
+
+    def _allocate(self) -> None:
+        if self.minute >= self.T + self.L:
+            return
+        seats = self.room.available_seats()
+        ids = self.queue.eligible_student_ids(len(seats), self.minute)
+        if not ids:
+            return
+        plan = select_seats(ids, seats, self._selection_rng)
+        targets = {item.final_seat_id for item in plan.assignments}
+        owners = {seat.student_id for seat in self.room.seats.values()}
+        if (
+            tuple(item.student_id for item in plan.assignments) != ids
+            or len(targets) != len(ids)
+            or not targets <= {seat.seat_id for seat in seats}
+        ):
+            raise RuntimeError("选座方案的队序、人数或座位不一致")
+        for student_id in ids:
+            student = self.students[student_id]
+            entry = self.queue.get_entry(student_id)
+            if (
+                student.state is not StudentState.WAITING or student.has_seat
+                or student_id in owners or student.wait_start_time != entry.enqueue_time
+            ):
+                raise RuntimeError("选座申请人与当前持座或等待记录不一致")
+        for assignment in plan.assignments:
+            student = self.students[assignment.student_id]
+            seat = assignment.final_seat_id
+            self.room.assign(seat, student.student_id)
+            student.take_seat(seat, self.minute)
+            self.queue.confirm_seated(student, self.minute, room=self.room)
+            self._event("seated", student, seat)
+        self._selection = plan
+
+    def check_consistency(self) -> None:
+        self.room.check_consistency()
+        self.queue.check_consistency(self.students)
+        if set(self.agents) != set(self.students.values()):
+            raise RuntimeError("Mesa 注册集合与活动学生索引不一致")
+        for seat in self.room.seats.values():
+            if not seat.is_available:
+                student = self.students.get(seat.student_id)
+                state = StudentState.LEARNING if seat.state is SeatState.OCCUPIED else StudentState.AWAY
+                if student is None or student.seat_id != seat.seat_id or student.state is not state:
+                    raise RuntimeError("房间持座记录与学生不一致")
+        for student in self.students.values():
+            if student.state is StudentState.LEARNING:
+                self._require_seat(student, SeatState.OCCUPIED)
+            elif student.state is StudentState.AWAY:
+                self._require_seat(student, SeatState.HELD)
+            elif student.state is not StudentState.WAITING:
+                raise RuntimeError("稳定状态中存在未处理的学生")
+        if self.queue.expired_entries(self.minute):
+            raise RuntimeError("本分钟结束时存在未处理的超时学生")
+
+    def _record_minute(self) -> None:
+        t = self.minute
+        snapshot = self._snapshot()
+        self.events.extend(self._minute_events)
+        self.exits.extend(self._minute_exits)
+        if t >= self.T and (not self.students or t == self.T + self.L):
+            self.running = False
+            self.final_snapshot = snapshot
+            if not self.students:
+                self.stop_reason = "cleared"
+                self.clearance_minutes = t - self.T
+            else:
+                self.stop_reason = "clearance_limit"
+        else:
+            phase = "main" if t < self.T else "clearance"
+            # 样本描述即将经历的区间，下一边界才结算其学习量。
+            self.intervals.append(MinuteRecord(phase, t, t + 1, snapshot, self._selection))
