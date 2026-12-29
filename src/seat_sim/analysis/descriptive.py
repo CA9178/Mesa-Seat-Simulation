@@ -1,10 +1,11 @@
 """单次运行的冻结样本契约及 V1.2 指标读取。"""
 
+import statistics as stats
 from collections import Counter, defaultdict
 from collections.abc import Iterable
 from dataclasses import KW_ONLY, dataclass
 from enum import StrEnum
-from math import isfinite
+from math import isfinite, sqrt
 
 from .metrics import MetricsResult, MetricValue, Number, RunStatus, WaitGroup
 from .statistics import (
@@ -335,3 +336,38 @@ def prepare_samples(records: Iterable[ExperimentRecord], metric: MetricKey, *,
                               slot.pair_key.scenario_id, slot.strategy_id, slot.config_id)
         groups[key].append(row)
     return tuple(_prepare_group(key, metric, groups[key]) for key in sorted(groups))
+
+
+@dataclass(frozen=True, slots=True)
+class DescriptiveSummary(SampleGroup):
+    """保留原分组、样本与排除证据的运行间描述统计。"""
+
+    mean: Number | None
+    variance: Number | None
+    std: float | None
+    median: Number | None
+
+    @property
+    def n(self) -> int:
+        return self.counts.valid_count
+
+
+def _summarize_group(group: SampleGroup) -> DescriptiveSummary:
+    # 每次有效运行只贡献一个值，原运行的分子、分母和内部样本数仅用于追溯。
+    values = tuple(point.value for point in group.samples)
+    variance = stats.variance(values) if len(values) >= 2 else None
+    return DescriptiveSummary(
+        group=group.group, metric=group.metric, counts=group.counts,
+        samples=group.samples, exclusions=group.exclusions,
+        mean=stats.mean(values) if values else None,
+        variance=variance,
+        std=sqrt(variance) if variance is not None else None,
+        median=stats.median(values) if values else None,
+    )
+
+
+def summarize_runs(records: Iterable[ExperimentRecord], metric: MetricKey, *,
+                   plan: ExperimentPlan) -> tuple[DescriptiveSummary, ...]:
+    """按阶段 B 的确定顺序汇总单项指标，保留无有效样本的计划组。"""
+    groups = prepare_samples(records, metric, plan=plan)
+    return tuple(_summarize_group(group) for group in groups)

@@ -8,6 +8,7 @@ import pytest
 from seat_sim.analysis.descriptive import (
     DemandReuseError, ExclusionReason, MetricContractError, MetricKey, SamplePoint,
     SummaryCounts, _extract_metric, prepare_samples,
+    summarize_runs,
 )
 from seat_sim.analysis.metrics import (
     ClearanceMetrics, MetricsResult, MetricValue, PhaseMetrics, RunStatus,
@@ -301,3 +302,73 @@ def test_missing_metric_exclusion_is_local(result):
     assert valid.samples[0].value == 0.5
     with pytest.raises(ValueError, match="不守恒"):
         replace(valid.counts, success_count=0)
+
+
+@pytest.mark.parametrize("values, expected", [
+    ([1, 2, 3], (2, 1, 1, 2)),
+    ([1, 2, 3, 4], (2.5, 5 / 3, 1.2909944487358056, 2.5)),
+    ([7], (7, None, None, 7)),
+    ([0], (0, None, None, 0)),
+    ([0, 0, 0], (0, 0, 0, 0)),
+    ([9, 1, 2], (4, 19, 4.358898943540674, 2)),
+])
+def test_run_statistics_by_hand(result, values, expected):
+    slots = [planned(i) for i in range(len(values))]
+    records = []
+    for slot, value in zip(slots, values):
+        count = MetricValue("completed_students", value, value, None, None, "students")
+        records.append(attempt(slot, replace(result, run=(count,))))
+    target = key("completed_students", "run", "students")
+    (summary,) = summarize_runs(records, target, plan=ExperimentPlan(slots))
+    assert summary.n == len(values)
+    assert (summary.mean, summary.variance, summary.std, summary.median) == pytest.approx(expected)
+
+
+def test_empty_summary_preserves_exclusions(result):
+    slots = (planned(1), replace(planned(2), selected_run_id=None))
+    plan = ExperimentPlan(slots)
+    records = [attempt(slots[0], result)]
+    target = key("congestion_rate")
+    (group,) = prepare_samples(records, target, plan=plan)
+    (summary,) = summarize_runs(records, target, plan=plan)
+    assert summary.n == 0 and summary.samples == ()
+    assert (summary.mean, summary.variance, summary.std, summary.median) == (None,) * 4
+    assert summary.counts == group.counts and summary.exclusions == group.exclusions
+    assert [e.reason for e in summary.exclusions] == [
+        ExclusionReason.METRIC_MISSING, ExclusionReason.NOT_RUN,
+    ]
+
+
+def test_unequal_denominators_have_equal_run_weights(result):
+    slots = (planned(1), planned(2))
+    records = []
+    for slot, (num, den) in zip(slots, [(1, 2), (90, 100)]):
+        item = MetricValue("utilization_rate", num / den, num, den, den, "ratio")
+        records.append(attempt(slot, replace(result, main=replace(result.main, metrics=(item,)))))
+    (summary,) = summarize_runs(records, key(), plan=ExperimentPlan(slots))
+    assert [p.denominator for p in summary.samples] == [2, 100]
+    assert summary.n == 2
+    assert summary.mean == pytest.approx(0.7)
+    assert summary.median == pytest.approx(0.7)
+    assert summary.variance == pytest.approx(0.08)
+    assert summary.std == pytest.approx(0.282842712474619)
+
+
+def test_summary_determinism_isolation_and_frozen_input(result):
+    slots = [planned(2), planned(1), replace(planned(3), strategy_id="P1")]
+    records = [attempt(slots[0], result), attempt(slots[1], None), attempt(slots[2], None)]
+    plan = ExperimentPlan(slots)
+    before = deepcopy((records, plan))
+    summaries = summarize_runs(records, key(), plan=plan)
+    assert summaries == summarize_runs(records, key(), plan=plan)
+    assert summaries == summarize_runs(reversed(records), key(), plan=ExperimentPlan(reversed(slots)))
+    main, empty = summaries
+    assert main.n == 1 and main.mean == 0.5 and main.counts.execution_failed_count == 1
+    assert empty.n == 0 and empty.mean is None
+    occupied = summarize_runs(records, key("occupancy_rate"), plan=plan)
+    assert occupied[0].mean == 0.75
+    assert (records, plan) == before
+    with pytest.raises(FrozenInstanceError):
+        main.mean = 10
+    with pytest.raises(TypeError):
+        main.samples[0] = main.samples[0]

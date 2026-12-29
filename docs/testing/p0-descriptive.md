@@ -1,4 +1,28 @@
-# Statistics 第二阶段 A、B 开发报告
+# Statistics 第二阶段 A、B、C 开发报告
+
+## 阶段 C 描述统计
+
+按设计 §3、§7、§9 在 descriptive.py 中增加 `summarize_runs(records, metric, *, plan)`。调用一次 prepare_samples，按原顺序返回冻结 DescriptiveSummary 元组。摘要继承 SampleGroup，保留分组、指标、样本、计数和排除记录，n 取 counts.valid_count。未实现置信区间。
+
+仅使用每次有效运行的 value，按运行等权。标准库 statistics.mean 和 median 计算均值和中位数，statistics.variance 用 n−1 作分母，math.sqrt 对样本方差开方。空组四项均为 None，单样本仅返回均值及中位数。零方差的标准差为 0。
+
+| 测试 | 核对结果 |
+|---|---|
+| test_run_statistics_by_hand（6 项） | [1,2,3] 均值及中位数 2，方差和标准差 1。[1,2,3,4] 中位数 2.5、方差 5/3。另覆盖单值 7、单值 0、全零及乱序非对称样本 [9,1,2]。 |
+| test_empty_summary_preserves_exclusions | 空组保留缺失及未运行记录，计数与 B 一致。 |
+| test_unequal_denominators_have_equal_run_weights | 1/2 与 90/100 等权，均值与中位数 0.7，方差 0.08。 |
+| test_summary_determinism_isolation_and_frozen_input | 乱序和重复计算等值，输入不变，输出冻结。策略及利用率、占用率分别汇总。 |
+
+项目根目录沿用下方 A 阶段命令。[专项日志](p0-descriptive-c-unit.log) 35 passed in 0.94s，含新增 9 项。[完整回归日志](p0-descriptive-c.log) 283 passed in 1.33s，原基线 274 项全部通过。日志按既有规则保留在本地。
+
+### C 完整性核查
+
+开发前后 10 个原有模块及 test_statistics.py 的 SHA-256 均与阶段 A 表一致。两个扩展文件开发前与 B 的开发后哈希相符。排除导入及新增 C 段，统一 LF 并去掉段末空白后，A、B 合并定义区与 HEAD 的 SHA-256 逐项一致。
+
+| 文件 | A、B 定义区 SHA-256 | C 完成后全文件 SHA-256 |
+|---|---|---|
+| descriptive.py | 6fe8b2f4dd58dcfab2c94a7a9ce3959c3a765463497aaf3301d00e25ed2fd4f9 | 7F00309684481DA2E9278A14B6FF855AA177201578362A68AC13B4BA05201355 |
+| test_descriptive.py | bf6cb4ac07962639581f132c04b5803b0a1eb176d0fa29943b40a56234d08c54 | C754B28E481B9FC9BACF878F3332F3F3B0C7DD6C411BEC4F55A848895BB0BD8F |
 
 ## 阶段 B 分组与样本筛选
 
