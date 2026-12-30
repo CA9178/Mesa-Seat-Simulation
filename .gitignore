@@ -21,6 +21,7 @@ htmlcov/
 /references/streamlit/
 
 # Secrets
+.streamlit/secrets.toml
 .env
 .env.*
 !.env.example

@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import io
 import json
+import os
+import secrets
 import sys
 import zipfile
 from datetime import datetime, timezone
@@ -49,6 +51,7 @@ from seat_sim.config import (
 from seat_sim.experiments._json_codec import _decode, digest, unpack
 from seat_sim.experiments.persistence import ExperimentStore, Manifest
 from seat_sim.experiments.runner import BatchResult, run_batch
+from seat_sim.experiments.ui_history import delete_ui_run
 from seat_sim.simulation.reservation import ReservationRules
 from seat_sim.simulation.seat import SeatState
 
@@ -232,7 +235,7 @@ def build_ui_experiment_config(
         MetricKey("student_abandonment_rate", "main", "student_ratio", "V1.2"),
         MetricKey("evacuation_minutes", "clearance", "minutes", "V1.2"),
     )
-    ts_id = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
+    ts_id = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S%f")
     return validate_config(
         ExperimentConfig(
             experiment_id=f"ui-{scenario_preset}-{ts_id}",
@@ -692,6 +695,77 @@ def _fast_load_single_run_data(store_dir_str: str, run_id: str) -> RunData | Non
     return _decode(raw_data, RunData)
 
 
+def _history_actions(chosen: Path, available: set[str]) -> None:
+    state = st.session_state
+    owned = state.setdefault("owned_ui_runs", set())
+    token = os.environ.get("HISTORY_ADMIN_TOKEN")
+    if not token:
+        try:
+            token = st.secrets.get("HISTORY_ADMIN_TOKEN")
+        except st.errors.StreamlitSecretNotFoundError:
+            token = None
+    admin = False
+    if isinstance(token, str) and token.strip():
+        with st.expander("管理员管理跨会话记录"):
+            password = st.text_input("管理员口令", type="password", key="history_password")
+            admin = secrets.compare_digest(password.encode(), token.encode())
+            if password and not admin:
+                st.error("口令不正确")
+            if admin:
+                st.warning("管理员模式可删除所有访问者的交互记录。清空口令退出。")
+    else:
+        st.caption("管理跨会话记录需先在服务器配置 HISTORY_ADMIN_TOKEN。")
+    allowed = available if admin else available & owned
+    scope = "全部交互记录" if admin else "本次会话保存的记录"
+    st.caption(f"可删除范围为{scope}（{len(allowed)} 条）。每条包含该次仿真的所有策略和种子。正式实验只读。")
+    if not admin:
+        st.caption("刷新网页或重新连接后，旧记录需管理员口令才能删除。")
+    pending = state.get("history_pending")
+    if pending:
+        names, was_admin = pending
+        if was_admin != admin or not set(names) <= allowed:
+            state.pop("history_pending")
+            st.warning("权限或记录已变化，请重新选择。")
+            return
+        st.warning(f"即将永久删除以下 {len(names)} 条记录，无法撤销。请先导出需要保留的数据。")
+        st.code("\n".join(names), language=None)
+        confirm, cancel = st.columns(2)
+        if cancel.button("取消", key="history_cancel"):
+            state.pop("history_pending")
+            st.rerun()
+        if confirm.button("确认永久删除", type="primary", key="history_confirm"):
+            state.pop("history_pending")
+            errors = []
+            for name in names:
+                try:
+                    delete_ui_run(APP_HISTORY_ROOT, name, allowed)
+                except (OSError, ValueError, AttributeError) as exc:
+                    errors.append(f"{name} 删除失败：{exc}")
+                    continue
+                owned.discard(name)
+                _fast_load_history_records.clear(str(APP_HISTORY_ROOT / name))
+            if len(errors) < len(names):
+                _fast_load_single_run_data.clear()
+            state.pop("history_multi", None)
+            state["history_result"] = (len(names) - len(errors), errors)
+            st.rerun()
+        return
+    targets = []
+    if chosen.parent == APP_HISTORY_ROOT and chosen.name in allowed:
+        if st.button("删除当前记录", key="history_delete"):
+            targets = [chosen.name]
+    if allowed:
+        with st.expander("批量删除与清空"):
+            selected = st.multiselect("选择要删除的交互记录", sorted(allowed, reverse=True), key="history_multi")
+            if st.button("删除选中记录", disabled=not selected, key="history_batch"):
+                targets = selected
+            if st.button(f"清空{scope}（{len(allowed)} 条）", key="history_clear"):
+                targets = sorted(allowed)
+    if targets:
+        state["history_pending"] = (tuple(targets), admin)
+        st.rerun()
+
+
 def _render_history_tab() -> None:
     """历史区：浏览本地持久化实验库，支持按场景/策略筛选、一键恢复回放图表及下载 CSV/JSON。"""
     st.subheader("历史区 · 本地持久化实验记录与回放")
@@ -718,7 +792,18 @@ def _render_history_tab() -> None:
             if child.is_dir() and (child / "manifest.json").exists():
                 stores.append((f"压力测试 / {child.name}", child))
 
+    state = st.session_state
+    if "history_result" in state:
+        count, errors = state.pop("history_result")
+        if count:
+            st.success(f"已删除 {count} 条交互记录。")
+        for error in errors:
+            st.error(error)
+    if state.get("loaded_history_path") not in {str(p) for _, p in stores}:
+        for key in ("loaded_history_path", "loaded_history_data", "hist_sc_sel", "hist_st_sel", "hist_run_pick", "hist_snap_slider"):
+            state.pop(key, None)
     if not stores:
+        state.pop("history_pending", None)
         st.info("本地暂无历史实验记录。请在左侧勾选「保存记录到本地历史」后运行仿真，或运行 `python train.py`。")
         return
 
@@ -768,6 +853,8 @@ def _render_history_tab() -> None:
             )
     with dl_col2:
         load_clicked = st.button("从本地恢复并回放该实验库", key="load_history_store_btn")
+
+    _history_actions(chosen_path, {p.name for _, p in stores if p.parent == APP_HISTORY_ROOT})
 
     if load_clicked:
         with st.spinner("正在只读恢复历史运行记录..."):
@@ -983,8 +1070,10 @@ def main() -> None:
                 if save_local:
                     try:
                         run_dir = APP_HISTORY_ROOT / cfg.experiment_id
+                        run_dir.mkdir(parents=True, exist_ok=False)
                         store = ExperimentStore.create(run_dir, cfg)
                         store.save_batch(batch, expected_revision=0)
+                        st.session_state.setdefault("owned_ui_runs", set()).add(run_dir.name)
                         st.success(f"仿真完成，记录已保存到本地历史：`{run_dir.name}`")
                     except Exception as save_exc:
                         with error_box:
