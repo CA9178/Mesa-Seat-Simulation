@@ -10,6 +10,7 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
+from matplotlib import font_manager
 from matplotlib.figure import Figure
 
 from ..simulation.seat import SeatState
@@ -31,15 +32,16 @@ STRATEGY_COLORS: dict[str, str] = {
 }
 
 
+# addfont 不写入磁盘字体缓存，每个进程导入模块时注册一次，刷新字体匹配结果。
+_FONT_PATH = Path(__file__).resolve().parents[3] / "assets" / "fonts" / "NotoSansCJKsc-Regular.otf"
+font_manager.fontManager.addfont(str(_FONT_PATH))
+_FONT_FAMILY = font_manager.FontProperties(fname=str(_FONT_PATH)).get_name()
+
+
 def configure_chinese_font() -> None:
-    """配置跨平台中文字体回退，避免中文方块乱码与负号缺失。"""
-    matplotlib.rcParams["font.sans-serif"] = [
-        "Microsoft YaHei",
-        "SimHei",
-        "PingFang SC",
-        "Noto Sans CJK SC",
-        "DejaVu Sans",
-    ]
+    """在创建图表前统一设置所有 Matplotlib 文本的默认字体。"""
+    matplotlib.rcParams["font.family"] = [_FONT_FAMILY]
+    matplotlib.rcParams["font.sans-serif"] = [_FONT_FAMILY, "DejaVu Sans"]
     matplotlib.rcParams["axes.unicode_minus"] = False
 
 
