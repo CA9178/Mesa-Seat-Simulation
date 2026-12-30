@@ -56,6 +56,41 @@ DEFAULT_CONFIG_PATH = ROOT / "configs" / "main_experiment.json"
 RESULTS_ROOT = ROOT / "results"
 APP_HISTORY_ROOT = RESULTS_ROOT / "ui_runs"
 
+METRIC_LABELS = {
+    "utilization_rate": "实际座位利用率", "occupancy_rate": "座位占用率",
+    "held_idle_rate": "暂离闲置率", "reserved_idle_rate": "预约闲置率",
+    "average_waiting_time": "平均首次等待时间", "mean_queue_length": "平均排队人数",
+    "max_queue_length": "最大排队人数", "congestion_rate": "拥堵比例",
+    "conflict_events": "竞争事件数", "student_abandonment_rate": "学生放弃率",
+    "hold_expired_students": "暂离超时失座人数", "evacuation_minutes": "清场耗时",
+    "total_seconds": "仿真运行总耗时",
+}
+STATUS_LABELS = {"SUCCESS": "已完成", "INCOMPLETE": "未完成", "FAILED": "失败", "UNKNOWN": "未知"}
+COLUMN_LABELS = {
+    "scenario_id": "场景", "strategy_id": "策略", "metric": "统计指标",
+    "scope": "统计阶段", "unit": "单位", "n": "样本数", "mean": "均值",
+    "variance": "方差", "std": "标准差", "median": "中位数", "excluded": "排除数",
+    "ci_low": "置信区间下限", "ci_high": "置信区间上限",
+    "baseline": "基准策略", "candidate": "对比策略", "paired_n": "配对样本数",
+    "mean_diff": "平均差值", "std_diff": "差值标准差", "mean_pp": "平均差值（百分点）",
+    "relative_change": "相对变化率", "t_statistic": "t 统计量", "p_value": "p 值",
+    "holding_limit_minutes": "暂离保留期限（分钟）", "grace_minutes": "签到宽限期（分钟）",
+    "load_multiplier": "到达率倍率",
+    **{f"{key}_{suffix}": f"{label}（{stat}）"
+       for key, label in METRIC_LABELS.items() for suffix, stat in (("mean", "均值"), ("std", "标准差"))},
+}
+
+
+def _display_table(frame: pd.DataFrame) -> pd.DataFrame:
+    """仅翻译展示副本，筛选、统计和文件导出继续使用原字段。"""
+    view = frame.replace({
+        "metric": METRIC_LABELS, "状态": STATUS_LABELS,
+        "scope": {"main": "主观察窗口", "clearance": "清场阶段", "run": "全程"},
+        "unit": {"ratio": "比例", "student_ratio": "学生比例", "minutes": "分钟",
+                 "seconds": "秒", "events": "次", "students": "人"},
+    })
+    return view.rename(columns=lambda name: COLUMN_LABELS.get(name, name).replace("(min)", "（分钟）"))
+
 
 def validate_ui_inputs(
     *,
@@ -259,7 +294,7 @@ def _record_status(rec: ExperimentRecord) -> str:
 def _render_phase_cards(out_record: ExperimentRecord, run_data: RunData) -> None:
     """将主观察窗口 (0~T) 与清场疏散阶段 (T~T+L) 指标分开展示。"""
     m = out_record.metrics
-    st.markdown("**主观察窗口核心指标（0 ~ T 分钟）**")
+    st.markdown("**主观察窗口**　·　0 至 T 分钟")
     c1, c2, c3, c4, c5 = st.columns(5)
     util = _metric_val(m, "utilization_rate")
     occ = _metric_val(m, "occupancy_rate")
@@ -268,7 +303,7 @@ def _render_phase_cards(out_record: ExperimentRecord, run_data: RunData) -> None
     aband = _metric_val(m, "student_abandonment_rate")
     c1.metric("实际座位利用率", f"{util * 100:.1f}%" if util is not None else "N/A")
     c2.metric("座位占用率(含占座)", f"{occ * 100:.1f}%" if occ is not None else "N/A")
-    c3.metric("平均首次等待", f"{wait:.2f} min" if wait is not None else "N/A")
+    c3.metric("平均首次等待", f"{wait:.2f} 分钟" if wait is not None else "N/A")
     c4.metric("拥堵比例", f"{cong * 100:.1f}%" if cong is not None else "N/A")
     c5.metric("学生放弃率", f"{aband * 100:.1f}%" if aband is not None else "N/A")
 
@@ -282,18 +317,17 @@ def _render_phase_cards(out_record: ExperimentRecord, run_data: RunData) -> None
     b_q = len(boundary_snap.queue) if boundary_snap else 0
     status_text = _record_status(out_record)
 
-    st.markdown("**清场疏散阶段指标（主窗口截止后 T ~ T+L 分钟）**")
+    st.markdown("**清场疏散**　·　T 至 T + L 分钟")
     k1, k2, k3, k4, k5 = st.columns(5)
-    k1.metric("清场疏散总耗时", f"{evac:.0f} min" if evac is not None else "N/A")
+    k1.metric("清场疏散总耗时", f"{evac:.0f} 分钟" if evac is not None else "N/A")
     k2.metric("截止时在座人数", f"{b_occ} 人")
     k3.metric("截止时暂离占座", f"{b_held} 座")
     k4.metric("截止时预约/排队", f"{b_res} 约 / {b_q} 排")
-    k5.metric("清场终止状态", status_text)
+    k5.metric("清场终止状态", STATUS_LABELS.get(status_text, status_text))
 
 
 def _render_single_and_compare(batch: BatchResult, rows: int, columns: int) -> None:
     """渲染结果区：多策略并排对照表 + 主窗口/清场分期指标卡 + 时间序列/热力图 + 分钟级座位动态回放。"""
-    st.subheader("结果区 · 策略指标并排对比")
     table_rows = []
     for out in batch.outcomes:
         ident = out.record.identity
@@ -325,40 +359,26 @@ def _render_single_and_compare(batch: BatchResult, rows: int, columns: int) -> N
         })
 
     df = pd.DataFrame(table_rows)
-    st.dataframe(df, width="stretch", hide_index=True)
-
     valid_outcomes = [o for o in batch.outcomes if o.data is not None]
     if not valid_outcomes:
+        st.subheader("策略指标对比")
+        st.dataframe(_display_table(df), width="stretch", hide_index=True)
         st.warning("当前批次暂无可展示的明细运行数据。")
         return
 
     options = [
-        f"{o.record.identity.scenario_id} | {STRATEGY_LABELS.get(o.record.identity.strategy_id, o.record.identity.strategy_id)} | seed={o.record.identity.seed}"
+        f"{o.record.identity.scenario_id} | {STRATEGY_LABELS.get(o.record.identity.strategy_id, o.record.identity.strategy_id)} | 随机种子 {o.record.identity.seed}"
         for o in valid_outcomes
     ]
-    chosen_idx = st.selectbox("选择查看单次仿真详情与热力图", range(len(options)), format_func=lambda i: options[i])
+    chosen_idx = st.selectbox("单次仿真详情 · 场景 / 策略 / 随机种子", range(len(options)), format_func=lambda i: options[i])
     out = valid_outcomes[chosen_idx]
     assert out.data is not None
 
     _render_phase_cards(out.record, out.data)
 
-    col_left, col_right = st.columns(2)
-    with col_left:
-        fig_ts = plot_run_timeseries(out.data)
-        _show_fig(fig_ts)
-    with col_right:
-        hm_mode = st.radio(
-            "热力图模式",
-            ("utilization", "idle"),
-            format_func=lambda x: "实际使用率" if x == "utilization" else "占座/预约闲置率",
-            horizontal=True,
-        )
-        fig_hm = plot_seat_heatmap(out.data, rows=rows, columns=columns, mode=hm_mode)
-        _show_fig(fig_hm)
-
     # 分钟级座位四态时间轴动态回放（支持同分钟双策略并排对比）
     st.markdown("---")
-    st.subheader("自习室座位实时四态 · 分钟级时间轴回放")
+    st.subheader("座位状态回放")
     max_step = max(len(o.data.intervals) - 1 for o in valid_outcomes if o.data is not None)
     slider_max = max(max_step, 1)
     if "live_playback_slider" not in st.session_state:
@@ -366,7 +386,7 @@ def _render_single_and_compare(batch: BatchResult, rows: int, columns: int) -> N
     elif st.session_state["live_playback_slider"] > slider_max:
         st.session_state["live_playback_slider"] = slider_max
     minute_t = st.slider(
-        "拖动时间轴查看第 t 分钟全教室座位状态（支持主窗口与清场期）",
+        "回放时间（分钟） · 主观察窗口与清场阶段",
         min_value=0,
         max_value=slider_max,
         key="live_playback_slider",
@@ -402,6 +422,23 @@ def _render_single_and_compare(batch: BatchResult, rows: int, columns: int) -> N
         fig_snap = plot_seat_snapshot(out.data, rows=rows, columns=columns, minute=minute_t)
         _show_fig(fig_snap)
 
+    st.subheader("趋势与热力图")
+    col_left, col_right = st.columns(2)
+    with col_left:
+        fig_ts = plot_run_timeseries(out.data)
+        _show_fig(fig_ts)
+    with col_right:
+        hm_mode = st.radio(
+            "热力图模式",
+            ("utilization", "idle"),
+            format_func=lambda x: "实际使用率" if x == "utilization" else "占座/预约闲置率",
+            horizontal=True,
+        )
+        fig_hm = plot_seat_heatmap(out.data, rows=rows, columns=columns, mode=hm_mode)
+        _show_fig(fig_hm)
+
+    st.subheader("策略指标对比")
+    st.dataframe(_display_table(df), width="stretch", hide_index=True)
     st.download_button(
         "下载本次对比结果 CSV",
         data=df.to_csv(index=False).encode("utf-8-sig"),
@@ -435,7 +472,8 @@ def _build_results_zip_bytes() -> bytes:
 
 def _render_batch_evaluation_tab() -> None:
     """展示已落盘的 790 次主实验、敏感性分析、P3 二维调优与极端压力测试仪表盘。"""
-    st.subheader("正式 790 次批量实验、参数调优与极端压力测试仪表盘")
+    st.subheader("批量实验概览")
+    st.caption("790 次实验 · 主实验、敏感性分析、P3 参数调优与极端压力测试")
     desc_csv = RESULTS_ROOT / "summary_descriptive.csv"
     paired_csv = RESULTS_ROOT / "summary_paired.csv"
     sens_csv = RESULTS_ROOT / "summary_sensitivity.csv"
@@ -474,22 +512,22 @@ def _render_batch_evaluation_tab() -> None:
 
         kc1.metric(
             "S2 常规高峰 · P1 利用率增益",
-            f"+{s2_p1_pp:.2f} pp" if s2_p1_pp is not None else "N/A",
+            f"+{s2_p1_pp:.2f} 个百分点" if s2_p1_pp is not None else "N/A",
             delta="p < 0.001 ***" if s2_p1_p is not None and s2_p1_p < 0.001 else None,
         )
         kc2.metric(
             "S3 考前高压 · P1 利用率增益",
-            f"+{s3_p1_pp:.2f} pp" if s3_p1_pp is not None else "N/A",
+            f"+{s3_p1_pp:.2f} 个百分点" if s3_p1_pp is not None else "N/A",
             delta="p < 0.001 ***" if s3_p1_p is not None and s3_p1_p < 0.001 else None,
         )
         kc3.metric(
             "S3 考前高压 · P3 利用率增益",
-            f"+{s3_p3_pp:.2f} pp" if s3_p3_pp is not None else "N/A",
+            f"+{s3_p3_pp:.2f} 个百分点" if s3_p3_pp is not None else "N/A",
             delta="p < 0.001 ***" if s3_p3_p is not None and s3_p3_p < 0.001 else None,
         )
         kc4.metric(
             "S3 考前高压 · P3 放弃率变化",
-            f"{s3_p3_ab:+.2f} pp" if s3_p3_ab is not None else "N/A",
+            f"{s3_p3_ab:+.2f} 个百分点" if s3_p3_ab is not None else "N/A",
             delta="显著降低拥堵放弃" if s3_p3_ab is not None and s3_p3_ab < 0 else None,
             delta_color="inverse",
         )
@@ -529,6 +567,7 @@ def _render_batch_evaluation_tab() -> None:
         m_filter = st.multiselect(
             "筛选指标",
             options=metric_opts,
+            format_func=lambda key: METRIC_LABELS.get(key, key),
             default=default_metrics or metric_opts[:5],
             key="batch_metric_filter",
         )
@@ -538,8 +577,8 @@ def _render_batch_evaluation_tab() -> None:
         & desc_df["strategy_id"].isin(st_filter)
         & desc_df["metric"].isin(m_filter)
     ]
-    st.markdown("**描述统计（均值、方差、标准差、95% CI）**")
-    st.dataframe(filtered_desc, width="stretch", hide_index=True)
+    st.markdown("**描述统计（均值、方差、标准差、95% 置信区间）**")
+    st.dataframe(_display_table(filtered_desc), width="stretch", hide_index=True)
 
     if not paired_df.empty:
         cand_filter = [s for s in st_filter if s != "P0"]
@@ -548,11 +587,11 @@ def _render_batch_evaluation_tab() -> None:
             & paired_df["candidate"].isin(cand_filter)
             & paired_df["metric"].isin(m_filter)
         ]
-        st.markdown("**配对比较（P1 / P2 / P3 vs P0 Baseline）**")
+        st.markdown("**配对比较（P1 / P2 / P3 与基准策略 P0）**")
         if filtered_paired.empty:
             st.info("当前筛选条件下无配对比较行（请至少勾选 P1 / P2 / P3 中的一个候选策略）。")
         else:
-            st.dataframe(filtered_paired, width="stretch", hide_index=True)
+            st.dataframe(_display_table(filtered_paired), width="stretch", hide_index=True)
 
     charts_dir = RESULTS_ROOT / "charts"
     if charts_dir.exists():
@@ -589,17 +628,17 @@ def _render_batch_evaluation_tab() -> None:
     if p3_csv.exists():
         p3_df = pd.read_csv(p3_csv)
         st.markdown("**P3 组合策略二维参数调优明细（暂离期限 × 预约签到宽限期，S3 场景）**")
-        st.dataframe(p3_df, width="stretch", hide_index=True)
+        st.dataframe(_display_table(p3_df), width="stretch", hide_index=True)
 
     if stress_csv.exists():
         stress_df = pd.read_csv(stress_csv)
-        st.markdown("**极端到达率压力测试数据（0.5×～2.5×，P0 vs P1 vs P3）**")
-        st.dataframe(stress_df, width="stretch", hide_index=True)
+        st.markdown("**极端到达率压力测试数据（0.5×～2.5×，P0、P1、P3）**")
+        st.dataframe(_display_table(stress_df), width="stretch", hide_index=True)
 
     if sens_csv.exists():
         sens_df = pd.read_csv(sens_csv)
         st.markdown("**暂离保留期限敏感性数据**")
-        st.dataframe(sens_df, width="stretch", hide_index=True)
+        st.dataframe(_display_table(sens_df), width="stretch", hide_index=True)
 
 
 def _extract_record_dict_fast(fpath: Path) -> dict:
@@ -780,7 +819,7 @@ def _render_history_tab() -> None:
             })
 
         rec_df = pd.DataFrame(summary_rows)
-        st.dataframe(rec_df, width="stretch", hide_index=True)
+        st.dataframe(_display_table(rec_df), width="stretch", hide_index=True)
         st.download_button(
             f"下载 {chosen_path.name} 筛选明细 CSV",
             data=rec_df.to_csv(index=False).encode("utf-8-sig"),
@@ -791,7 +830,7 @@ def _render_history_tab() -> None:
 
         if filtered_recs:
             run_labels = [
-                f"{r.identity.scenario_id} | {r.identity.strategy_id} | seed={r.identity.seed} ({_record_status(r)})"
+                f"{r.identity.scenario_id} | {r.identity.strategy_id} | 随机种子 {r.identity.seed} ({STATUS_LABELS.get(_record_status(r), _record_status(r))})"
                 for r in filtered_recs
             ]
             pick_idx = st.selectbox("选择单条历史运行回放图表与时间轴", range(len(run_labels)), format_func=lambda i: run_labels[i], key="hist_run_pick")
@@ -828,29 +867,56 @@ def _render_history_tab() -> None:
 
 def main() -> None:
     st.set_page_config(page_title="自习室座位仿真与占座策略分析系统", layout="wide")
-    st.title("基于 Mesa 的自习室座位选择行为仿真与占座策略系统")
-    st.caption("项目 112 · 支持 P0～P3 多策略并排对比、四态时间序列、座位热力图、敏感性分析与本地历史追溯")
+    st.html("""
+    <style>
+      [data-testid="stMainBlockContainer"] {padding: 4.5rem 4% 3rem; max-width: 1560px}
+      [data-testid="stSidebar"] {border-right: 1px solid #dfe6f0}
+      [data-testid="stSidebar"] [data-testid="stForm"] {padding: 0; border: none}
+      h1 {font-size: clamp(1.6rem, 3vw, 2.1rem); letter-spacing: .02em}
+      h3 {font-size: 1.15rem}
+      [data-testid="stMetric"], [data-testid="stExpander"] {
+        background: white; border: 1px solid #dfe6f0; border-radius: 12px;
+      }
+      [data-testid="stMetric"] {padding: .8rem 1rem; box-shadow: 0 2px 4px #18396805}
+      [data-testid="stMetricLabel"] {color: #50647d}
+      [data-testid="stMetricValue"] {font-size: clamp(1.1rem, 1.8vw, 1.65rem); font-weight: 650}
+      [data-testid="stMetricValue"] > div {white-space: normal; overflow-wrap: anywhere}
+      [data-testid="stTabs"] [role="tablist"] {gap: 1.6rem; margin-bottom: .5rem}
+      [role="tab"] p {font-size: .98rem; font-weight: 600}
+      .room-heading {border-left: 4px solid #205bc4; padding-left: 1rem; margin-bottom: .5rem}
+      .room-heading h1 {padding: 0 0 .35rem}
+      .room-heading small {color: #526783; font-size: .9rem}
+    </style>
+    <div class="room-heading">
+      <h1>自习室座位仿真系统</h1>
+      <small>项目 112　/　基于 Mesa 的学生选座行为与占座策略分析</small>
+    </div>
+    """)
 
     # ===================== 1. 输入区 =====================
     with st.sidebar:
-        st.header("输入区 · 仿真参数配置")
+        st.subheader("仿真参数")
         with st.form("sim_input_form"):
+            st.markdown("**场景与策略**")
             scenario_preset = st.selectbox("需求场景预设", ("S1", "S2", "S3"), index=2, help="S1=低需求，S2=常规需求，S3=高需求(考前高峰)")
             strategies = st.multiselect("对比策略集合", ["P0", "P1", "P2", "P3"], default=["P0", "P1", "P3"])
+            st.markdown("**座位与时间**")
             col_r, col_c = st.columns(2)
             rows = col_r.number_input("自习室行数", value=6, step=1)
             columns = col_c.number_input("自习室列数", value=10, step=1)
             col_t, col_l = st.columns(2)
-            T = col_t.number_input("主窗口 T (分钟)", value=180, step=10)
-            L = col_l.number_input("清场上限 L (分钟)", value=360, step=30)
+            T = col_t.number_input("主窗口 T（分）", value=180, step=10)
+            L = col_l.number_input("清场 L（分）", value=360, step=30)
             seed = st.number_input("随机种子 seed", value=1001, step=1)
-            holding_limit = st.number_input("P1/P3 暂离限时 (分钟)", value=20, step=5)
-            max_locks = st.number_input("P2/P3 最大预约锁座数", value=30, step=5)
-            grace_minutes = st.number_input("P2/P3 签到宽限期 (分钟)", value=10, step=5)
-            absence_prob = st.number_input("每分钟暂离概率", value=0.018, step=0.002, format="%.3f")
-            reserve_prob = st.number_input("预约意愿概率", value=0.40, step=0.05, format="%.2f")
-            no_show_prob = st.number_input("预约爽约概率", value=0.15, step=0.05, format="%.2f")
-            delay_prob = st.number_input("预约迟到概率", value=0.15, step=0.05, format="%.2f")
+            with st.expander("暂离与预约"):
+                holding_limit = st.number_input("P1/P3 暂离限时 (分钟)", value=20, step=5)
+                max_locks = st.number_input("P2/P3 最大预约锁座数", value=30, step=5)
+                grace_minutes = st.number_input("P2/P3 签到宽限期 (分钟)", value=10, step=5)
+            with st.expander("学生行为概率"):
+                absence_prob = st.number_input("每分钟暂离概率", value=0.018, step=0.002, format="%.3f")
+                reserve_prob = st.number_input("预约意愿概率", value=0.40, step=0.05, format="%.2f")
+                no_show_prob = st.number_input("预约爽约概率", value=0.15, step=0.05, format="%.2f")
+                delay_prob = st.number_input("预约迟到概率", value=0.15, step=0.05, format="%.2f")
             save_local = st.checkbox("保存实验记录到本地历史", value=True)
             submitted = st.form_submit_button("开始仿真并对比", type="primary", width="stretch")
 
@@ -930,14 +996,17 @@ def main() -> None:
                     st.error(f"仿真执行异常：{run_exc}")
 
     # ===================== 3. 结果区 & 4. 历史区 =====================
-    tab_sim, tab_eval, tab_hist = st.tabs(["交互仿真与策略对比", "790次批量实验与压力测试", "历史记录与导出"])
+    tab_sim, tab_eval, tab_hist = st.tabs(["仿真与对比", "批量实验", "历史与导出"])
 
     with tab_sim:
         if "last_batch" in st.session_state:
             r, c = st.session_state["last_dims"]
             _render_single_and_compare(st.session_state["last_batch"], r, c)
         else:
-            st.info("请在左侧「输入区」设置参数并点击 **开始仿真并对比**，即可实时查看四态时间序列、座位热力图与多策略并排指标。")
+            with st.container(border=True):
+                st.subheader("开始一次仿真")
+                st.write("在侧边栏选择需求场景和管理策略，设置座位与时间后，点击 **开始仿真并对比**。")
+                st.caption("运行完成后，可查看座位状态回放、利用率热力图和策略对比表。")
 
     with tab_eval:
         _render_batch_evaluation_tab()

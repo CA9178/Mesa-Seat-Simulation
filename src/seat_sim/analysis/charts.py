@@ -104,7 +104,7 @@ def plot_run_timeseries(run_data: RunData, *, title: str | None = None) -> Figur
     ax1.set_ylim(0, max(run_data.capacity, 1))
     ax1.legend(loc="upper right", ncol=2, fontsize=8.5, frameon=True)
     ax1.grid(axis="y", linestyle=":", alpha=0.5)
-    ax1.set_title(title or f"单次仿真座位状态与队列时间序列 (容量={run_data.capacity}, T={run_data.main_minutes}min)")
+    ax1.set_title(title or f"单次仿真座位状态与队列时间序列 (容量={run_data.capacity}, 主观察窗口 {run_data.main_minutes} 分钟)")
 
     ax2.set_xlabel("仿真时间 (分钟)")
     ax2.set_ylabel("排队人数")
@@ -153,7 +153,8 @@ def plot_seat_heatmap(
     ax.set_xlabel("列号")
     ax.set_ylabel("行号")
     default_label = "实际学习使用率" if mode == "utilization" else "占座/预约闲置占比"
-    ax.set_title(title or f"自习室座位空间热力图 — {default_label} ({phase} 阶段)")
+    phase_label = {"main": "主观察窗口", "clearance": "清场阶段", "all": "全程"}.get(phase, phase)
+    ax.set_title(title or f"自习室座位空间热力图 — {default_label} （{phase_label}）")
     return fig
 
 
@@ -274,7 +275,7 @@ def plot_sensitivity_curve(
         ax.fill_between(x, np.maximum(0.0, y - err), y + err, color=color, alpha=0.16)
 
     ax.set_xticks(levels)
-    ax.set_xlabel("暂离保留期限 holding_limit_minutes (分钟)")
+    ax.set_xlabel("暂离保留期限（分钟）")
     ax.set_ylabel(f"{metric_label} (%)" if as_percent else metric_label)
     ax.set_title(title or f"暂离保留期限敏感性分析 — {metric_label}")
     ax.legend(loc="best", fontsize=9)
@@ -349,7 +350,7 @@ def plot_seat_snapshot(
     util_now = counts[SeatState.OCCUPIED] / cap * 100.0
     ax.set_title(
         title
-        or f"t = {rec.start} min ({phase_label}) | 在座 {counts[SeatState.OCCUPIED]} ({util_now:.0f}%) · "
+        or f"第 {rec.start} 分钟 ({phase_label}) | 在座 {counts[SeatState.OCCUPIED]} ({util_now:.0f}%) · "
         f"暂离 {counts[SeatState.HELD]} · 预约 {counts[SeatState.RESERVED]} · 排队 {q_len} 人",
         fontsize=10,
     )
@@ -393,10 +394,10 @@ def plot_p3_tuning_heatmap(
             fmt = f"{val:.1f}%" if as_percent else f"{val:.2f}"
             ax.text(c, r, fmt, ha="center", va="center", color=txt_color, fontsize=9.5, fontweight="bold")
 
-    ax.set_xticks(range(len(grace_minutes)), [f"{g} min" for g in grace_minutes])
-    ax.set_yticks(range(len(holding_limits)), [f"{h} min" for h in holding_limits])
-    ax.set_xlabel("预约签到宽限期 grace_minutes (分钟)")
-    ax.set_ylabel("暂离保留期限 holding_limit_minutes (分钟)")
+    ax.set_xticks(range(len(grace_minutes)), [f"{g} 分钟" for g in grace_minutes])
+    ax.set_yticks(range(len(holding_limits)), [f"{h} 分钟" for h in holding_limits])
+    ax.set_xlabel("预约签到宽限期（分钟）")
+    ax.set_ylabel("暂离保留期限（分钟）")
     suffix = ""
     if baseline_value is not None:
         bval = baseline_value * scale
